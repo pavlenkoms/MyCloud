@@ -1,0 +1,36 @@
+# Внутри http {}
+limit_req_zone $binary_remote_addr zone=logins:10m rate=5r/m;
+server {
+    listen 443 ssl;
+    server_name cloud.example.org;
+    ssl_certificate /etc/ssl/cloud/fullchain.pem;
+    ssl_certificate_key /etc/ssl/cloud/privkey.pem;
+    client_max_body_size 16g;
+    client_body_timeout 300s;
+    proxy_read_timeout 600s;
+    proxy_send_timeout 600s;
+    proxy_request_buffering off;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_cookie_flags session secure httponly samesite=strict;
+    location = /api/login {
+        limit_req zone=logins burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8080;
+    }
+    location /_cloud/ {
+        internal;
+        alias /srv/mycloud/data/files/1/;
+        disable_symlinks on;
+        sendfile on;
+        add_header Content-Security-Policy "sandbox; default-src 'none'" always;
+        add_header X-Content-Type-Options nosniff always;
+    }
+    location /s/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:8080;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+    }
+}

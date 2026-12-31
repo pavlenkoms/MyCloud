@@ -1,0 +1,10 @@
+[package]
+name="cloud-media"
+version="0.1.0"
+edition.workspace=true
+[dependencies]
+anyhow.workspace=true
+serde.workspace=true
+image={version="=0.25.6",default-features=false,features=["jpeg","png","gif","webp"]}
+kamadak-exif="0.6"
+turbojpeg={version="1.6",optional=true,default-features=false,features=["cmake","require-simd"]}

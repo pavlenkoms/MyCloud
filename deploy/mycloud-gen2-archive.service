@@ -1,0 +1,17 @@
+[Unit]
+Description=Read-only archive for MyCloud Gen2 admin
+Before=mycloud-gen2.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/storage/disk1/my_cloud_gen2
+ExecStartPre=/usr/bin/mountpoint -q /mnt/storage/disk1
+ExecStartPre=/usr/bin/test -f data/.archive-ro
+ExecStartPre=/usr/bin/test -d /mnt/storage/disk1/archive
+ExecStart=/mnt/storage/disk1/my_cloud_gen2/tools/usr/bin/bindfs -f -r --no-allow-other --perms=a-w -o nosuid,nodev,noexec /mnt/storage/disk1/archive /mnt/storage/disk1/my_cloud_gen2/data/files/1/archive
+ExecStartPost=/bin/bash /mnt/storage/disk1/my_cloud_gen2/current/check-mount.sh
+ExecStop=/usr/bin/fusermount3 -u /mnt/storage/disk1/my_cloud_gen2/data/files/1/archive
+Restart=on-failure
+RestartSec=10
+UMask=0077

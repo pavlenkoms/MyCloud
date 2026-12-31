@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>MyCloud · Файлы</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <svg style="display: none" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="logo" viewBox="0 0 40 40">
+        <rect width="40" height="40" rx="13" fill="#5147ed" />
+        <path
+          d="M12 28a6 6 0 0 1-1-12 9 9 0 0 1 17-1 6.6 6.6 0 0 1 0 13Z"
+          fill="white"
+        />
+        <path
+          d="M16 22l4-4 4 4m-4-3v10"
+          fill="none"
+          stroke="#5147ed"
+          stroke-width="2.5"
+          stroke-linecap="round"
+        />
+      </symbol>
+    </svg>
+    <section id="gate" hidden>
+      <form id="login">
+        <svg class="logo"><use href="#logo" /></svg>
+        <h1>Вход в MyCloud</h1>
+        <label
+          >Имя пользователя<input
+            autocomplete="username"
+            value="admin"
+            id="username"
+            required /></label
+        ><label
+          >Пароль<input
+            id="pass"
+            autocomplete="current-password"
+            type="password"
+            required
+            autofocus /></label
+        ><label
+          >Код 2FA, если включён<input
+            id="otp"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="6" /></label
+        ><button class="primary">Войти</button
+        ><label id="ldapChoice" hidden
+          ><input type="checkbox" id="ldap" />Войти через LDAP / AD</label
+        ><a id="oauth" href="/api/oauth/start" hidden>Войти через OAuth2</a
+        ><small id="failure"></small>
+      </form>
+    </section>
+    <div id="shell" hidden>
+      <aside>
+        <strong
+          ><svg class="logo"><use href="#logo" /></svg>MyCloud</strong
+        >
+        <nav id="nav"></nav>
+        <button id="account">Учётная запись</button
+        ><button id="logout" title="Выйти">
+          <b>A</b> <i id="identity">admin</i> <span>Выйти</span>
+        </button>
+      </aside>
+      <main>
+        <header>
+          <label id="searchBox"
+            ><input
+              id="search"
+              type="search"
+              placeholder="Поиск файлов"
+              aria-label="Поиск файлов" /></label
+          ><button id="folder">Новая папка</button
+          ><button class="primary" id="upload">Загрузить</button
+          ><input id="picker" hidden multiple type="file" />
+        </header>
+        <progress id="progress" hidden></progress>
+        <div class="line">
+          <h1 id="crumb"></h1>
+          <button id="filter">Фильтры</button
+          ><button id="layout" aria-label="Сменить вид"></button>
+        </div>
+        <section id="photoTools" hidden>
+          <div class="photoControls">
+            <label>Дата съёмки <input type="date" id="taken" /></label>
+            <label
+              >Размер плиток
+              <input type="range" min="112" max="300" value="185" id="density"
+            /></label>
+            <button id="mapToggle" aria-pressed="false">На карте</button>
+          </div>
+          <div
+            id="map"
+            role="region"
+            aria-label="Места съёмки на странице"
+            hidden
+          ></div>
+        </section>
+        <form id="filters" hidden>
+          <select name="kind">
+            <option value="">Все типы</option>
+            <option value="folder">Папки</option>
+            <option value="file">Файлы</option>
+            <option>pdf</option>
+            <option>jpg</option>
+            <option>png</option>
+            <option>mp4</option></select
+          ><input name="tag" placeholder="Тег" /><input
+            name="min"
+            type="number"
+            placeholder="От, байт"
+            min="0"
+          /><input
+            name="max"
+            type="number"
+            placeholder="До, байт"
+            min="0"
+          /><input
+            name="since"
+            type="date"
+            aria-label="Изменены после"
+          /><button>Применить</button><button type="reset">Сбросить</button>
+        </form>
+        <div id="bulk" hidden>
+          <span></span><button>Скачать ZIP</button><button>Переместить</button
+          ><button>Удалить</button>
+        </div>
+        <div class="row heading">
+          <input type="checkbox" id="all" aria-label="Выбрать всё" /><button
+            data-sort="name"
+          >
+            Имя</button
+          ><button data-sort="date">Изменено</button
+          ><button data-sort="size">Размер</button>
+        </div>
+        <div id="list"></div>
+        <footer id="pager">
+          <span id="count" role="status"></span>
+          <div id="pagination" role="navigation" aria-label="Страницы">
+            <button id="prev" aria-label="Предыдущая страница">‹</button>
+            <div id="pages"></div>
+            <button id="next" aria-label="Следующая страница">›</button>
+            <form id="jump">
+              <input
+                id="pageNumber"
+                type="number"
+                min="1"
+                required
+                aria-label="Номер страницы"
+              /><button>Перейти</button>
+            </form>
+          </div>
+        </footer>
+      </main>
+    </div>
+    <div id="menu" hidden></div>
+    <div id="toast" hidden role="status"></div>
+    <dialog id="modal">
+      <form method="dialog">
+        <h2></h2>
+        <div id="fields"></div>
+        <footer>
+          <button value="cancel">Закрыть</button
+          ><button class="primary" value="ok">Сохранить</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="viewer">
+      <header>
+        <button id="left">←</button><button id="right">→</button><span></span
+        ><button id="convert" hidden>Совместимый MP4</button
+        ><button id="zoom">＋</button><button id="full">⛶</button><a>Скачать</a
+        ><button id="close">Закрыть</button>
+      </header>
+      <article></article>
+    </dialog>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

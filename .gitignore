@@ -1,0 +1,8 @@
+/target
+/data
+/config.toml
+.DS_Store
+.env
+node_modules/
+__pycache__/
+providers.json

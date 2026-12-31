@@ -1,0 +1,40 @@
+# HTTP для локальной разработки. В production нужен reverse-proxy с TLS.
+listen="127.0.0.1:8080"
+# Локальный каталог хранения вне web/
+data="data"
+# Параллельные операции ввода-вывода и фоновые CPU-задачи
+io=64
+cpu=4
+# Порог предупреждения о медленных запросах, миллисекунды
+slow_ms=500
+# trace, debug, info, warn, error
+log_level="info"
+# stderr или путь к файлу
+log_target="stderr"
+# Срок хранения и предел в процентах от свободного места
+trash_days=30
+trash_percent=50
+# Интервал полного обхода и задержка после событий ФС, секунды
+scan_seconds=86400
+debounce_seconds=2
+# Размер транзакции, скорость обхода и максимальная глубина
+batch=200
+entries_per_second=2000
+depth=64
+# Только за Nginx с internal location /_cloud/
+x_accel=false
+
+# Срок сессии, секунды
+session_seconds=86400
+# Одновременные задания FFmpeg, включая превью
+video_workers=1
+
+# Окно запуска полной сверки по UTC. Одинаковые часы разрешают весь день.
+scan_start_hour=0
+scan_end_hour=0
+# Доля доступных ядер, бюджет индекса в МиБ, чтение EXIF в КиБ/с
+index_cpu_percent=25
+index_memory_mb=128
+index_read_kib=8192
+# При достижении порога Linux iowait темп снижается вчетверо
+iowait_percent=15

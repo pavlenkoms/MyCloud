@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Передать файл · MyCloud</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <section id="gate">
+      <form id="login">
+        <h1>Передать файл</h1>
+        <label>Файл<input type="file" required id="file" /></label
+        ><label
+          >Пароль ссылки, если задан<input
+            id="pass"
+            type="password"
+            autocomplete="off" /></label
+        ><button class="primary">Отправить</button
+        ><output role="status"></output>
+      </form>
+    </section>
+    <script type="module">
+      const form = document.querySelector("form"),
+        status = document.querySelector("output");
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const f = document.querySelector("#file").files[0],
+          pass = document.querySelector("#pass").value;
+        const headers = { "X-Cloud": "1" };
+        if (pass)
+          headers.Authorization =
+            "Basic " +
+            btoa(
+              String.fromCharCode(...new TextEncoder().encode("guest:" + pass)),
+            );
+        form.querySelector("button").disabled = true;
+        status.textContent = "Загрузка…";
+        try {
+          const r = await fetch(
+            "/s/" +
+              location.pathname.split("/").pop() +
+              "?path=" +
+              encodeURIComponent(f.name),
+            { method: "PUT", body: f, headers, credentials: "omit" },
+          );
+          status.textContent = r.ok
+            ? "Файл отправлен"
+            : r.status === 401
+              ? "Проверьте пароль"
+              : r.status === 413
+                ? "Файл слишком большой"
+                : r.status === 415
+                  ? "Недопустимый формат"
+                  : "Не удалось отправить файл";
+          if (r.ok) form.reset();
+        } catch {
+          status.textContent = "Ошибка соединения";
+        } finally {
+          form.querySelector("button").disabled = false;
+        }
+      };
+    </script>
+  </body>
+</html>

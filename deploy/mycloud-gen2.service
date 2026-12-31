@@ -1,0 +1,29 @@
+[Unit]
+Description=MyCloud Gen2 (local network)
+StartLimitIntervalSec=0
+Wants=mycloud-gen2-archive.service
+After=mycloud-gen2-archive.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/mountpoint -q /mnt/storage/disk1
+ExecStartPre=/bin/bash /mnt/storage/disk1/my_cloud_gen2/current/check-mount.sh
+WorkingDirectory=/mnt/storage/disk1/my_cloud_gen2
+ExecStart=/mnt/storage/disk1/my_cloud_gen2/current/cloud-server
+Environment=CLOUD_DATA=/mnt/storage/disk1/my_cloud_gen2/data
+Environment=CLOUD_LISTEN=192.168.1.99:8788
+Environment=CLOUD_CPU=4
+Environment=CLOUD_VIDEO_WORKERS=2
+Environment=CLOUD_FFMPEG=/mnt/storage/disk1/my_cloud_gen2/current/ffmpeg.sh
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+LockPersonality=true
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

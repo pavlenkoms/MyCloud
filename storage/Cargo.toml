@@ -1,0 +1,16 @@
+[package]
+name="cloud-storage"
+version="0.1.0"
+edition.workspace=true
+[dependencies]
+anyhow.workspace=true
+serde.workspace=true
+cloud-core={path="../core"}
+rusqlite={version="0.33",features=["bundled"]}
+serde_json="1"
+fs2="0.4"
+walkdir="2"
+zip={version="2",default-features=false}
+tokio.workspace=true
+tempfile.workspace=true
+tracing.workspace=true

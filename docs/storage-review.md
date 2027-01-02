@@ -14,3 +14,7 @@
 ## Остаточные риски
 
 ФС, журнал JSONL и БД не образуют общей транзакции. Компенсация ошибок операции не гарантирует отката после потери питания. Подмена проверенного пути сторонним локальным процессом между проверкой и открытием остаётся возможной. Требуется доверенная локальная ФС. Прикладная корзина не защищает от удаления в исходном каталоге архива. Прямой доступ к исходному пути у владельца на хосте сохранён. Публикация сервиса в интернете не проверялась.
+
+## M6 update
+
+New snapshots preserve external metadata separately before removing active archive index rows. The [recovery procedure](archive-recovery.md) covers identity checks, share approval, mount requirements and rollback. The original archive remains excluded.

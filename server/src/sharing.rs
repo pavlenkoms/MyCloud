@@ -1,6 +1,7 @@
 use super::*;
 use cloud_storage::{audit, Connection, OptionalExtension};
 const READ: i64 = 1;
+const FOLDER: i64 = 32;
 const EDIT: i64 = 2;
 const RESHARE: i64 = 4;
 const REQUEST: i64 = 8;
@@ -69,6 +70,166 @@ fn relative(g: &Grant, sub: &str) -> Result<String> {
     allowed(g.dir || sub.is_empty())?;
     clean(&join(&g.path, sub))
 }
+// Look up only the owner's current page. Never return tokens or recipient names.
+pub(super) fn indicators(db: &Connection, uid: i64, items: &mut [Value]) -> Result<()> {
+    let paths: Vec<_> = items
+        .iter()
+        .map(|item| {
+            if item["grant"].as_i64().unwrap_or_default() != 0 || !item["trash"].is_null() {
+                None
+            } else {
+                item["path"].as_str()
+            }
+        })
+        .collect();
+    let mut stmt = db.prepare(
+        "SELECT p.key,s.token IS NOT NULL,s.gid IS NOT NULL,s.rights,s.expires-unixepoch(),s.parent_grant,s.issuer
+         FROM json_each(?1) p CROSS JOIN files f CROSS JOIN shares s
+         WHERE f.owner=?2 AND f.path=p.value AND s.file=f.id
+         AND (s.expires IS NULL OR s.expires>unixepoch())")?;
+    let mut rows = stmt.query(params![serde_json::to_string(&paths)?, uid])?;
+    while let Some(row) = rows.next()? {
+        if let Some(parent) = row.get::<_, Option<i64>>(5)? {
+            if grant(db, parent, row.get(6)?).is_err() {
+                continue;
+            }
+        }
+        let status = &mut items[row.get::<_, usize>(0)?]["sharing"];
+        if row.get::<_, bool>(1)? {
+            status["link"] = json!(true);
+            status["request"] = json!(row.get::<_, i64>(3)? == REQUEST);
+            status["remaining"] = json!(row.get::<_, Option<i64>>(4)?);
+        } else if row.get::<_, bool>(2)? {
+            status["group"] = json!(true);
+        } else {
+            status["user"] = json!(true);
+        }
+    }
+    Ok(())
+}
+
+// The owner sees the whole tree of grants. Other issuers see only their own grants.
+fn outgoing(db: &Connection, root: &std::path::Path, uid: i64, a: &Args) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let mut stmt = tx.prepare(
+        "SELECT f.id,f.owner,f.path,f.dir,o.name,s.id,s.token IS NOT NULL,s.rights,s.expires,
+         s.hash IS NOT NULL,u.name,g.name,s.parent_grant,s.issuer,i.name
+         FROM shares s JOIN files f ON f.id=s.file JOIN users o ON o.id=f.owner
+         LEFT JOIN users u ON u.id=s.uid LEFT JOIN groups g ON g.id=s.gid
+         LEFT JOIN users i ON i.id=s.issuer
+         WHERE (f.owner=?1 OR s.issuer=?1) AND f.path NOT LIKE '/%'
+         AND (s.expires IS NULL OR s.expires>unixepoch())
+         ORDER BY f.path COLLATE NOCASE,f.id,s.id",
+    )?;
+    let mut rows = stmt.query([uid])?;
+    let mut items: Vec<Value> = Vec::new();
+    let mut last = None;
+    while let Some(r) = rows.next()? {
+        let file: i64 = r.get(0)?;
+        let own = r.get::<_, i64>(1)? == uid;
+        let parent: Option<i64> = r.get(12)?;
+        let issuer: Option<i64> = r.get(13)?;
+        let inherited = if let Some(id) = parent {
+            let Some(actor) = issuer else { continue };
+            let Ok(source) = grant(&tx, id, actor) else {
+                continue;
+            };
+            if source.file != file || source.rights & RESHARE == 0 {
+                continue;
+            }
+            Some(source.rights)
+        } else {
+            None
+        };
+        if !own && inherited.is_none() {
+            continue;
+        }
+        if last != Some(file) {
+            let full: String = r.get(2)?;
+            let name = full.rsplit('/').next().unwrap();
+            let path = if own { full.as_str() } else { "" };
+            items.push(
+                json!({"id":file,"name":name,"dir":r.get::<_,bool>(3)?,"path":path,
+             "mime":mime(&full),"owner":r.get::<_,String>(4)?,"grant":if own {None}else{parent},
+             "rights":inherited,"readonly":fs::external(root,uid,path),"entries":[], "sharing":{}}),
+            );
+            last = Some(file);
+        }
+        let item = items.last_mut().unwrap();
+        let rights: i64 = r.get(7)?;
+        if r.get::<_, bool>(6)? {
+            if !own {
+                continue;
+            }
+            let expires: Option<u64> = r.get(8)?;
+            item["link"] = json!({"expires":expires,"protected":r.get::<_,bool>(9)?,"preview":rights==PREVIEW,"request":rights==REQUEST});
+            item["sharing"]["link"] = json!(true);
+            item["sharing"]["request"] = json!(rights == REQUEST);
+            item["sharing"]["remaining"] = json!(expires.map(|t| t.saturating_sub(now())));
+        } else {
+            let user: Option<String> = r.get(10)?;
+            let group: Option<String> = r.get(11)?;
+            item["sharing"][if user.is_some() { "user" } else { "group" }] = json!(true);
+            item["entries"].as_array_mut().unwrap().push(json!({"id":r.get::<_,i64>(5)?,"user":user,
+                "group":group,"rights":rights,"issuer":r.get::<_,Option<String>>(14)?,"mine":issuer==Some(uid),
+                "parent":parent,"allowed":inherited}));
+        }
+    }
+    let search = a.q.trim().to_lowercase();
+    items.retain(|f| {
+        let matches = |v: &Value| {
+            v.as_str()
+                .is_some_and(|s| s.to_lowercase().contains(&search))
+        };
+        (a.kind.is_empty() || f["sharing"][&a.kind] == true)
+            && (search.is_empty()
+                || matches(&f["path"])
+                || matches(&f["name"])
+                || matches(&f["owner"])
+                || f["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches(&e["user"]) || matches(&e["group"]) || matches(&e["issuer"])))
+    });
+    let total = items.len();
+    let limit = if a.limit == 0 { 100 } else { a.limit.min(500) };
+    let items = items
+        .into_iter()
+        .skip(a.offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    Ok(json!({"items":items,"total":total,"more":total>a.offset.saturating_add(limit)}))
+}
+
+pub async fn manage(app: &App, who: &auth::Identity, a: Args, method: &str) -> Result<Response> {
+    let uid = who.uid;
+    let root = app.store.root.clone();
+    let actor = who.name.clone();
+    match method {
+        "GET" => Ok(Json(
+            app.store
+                .read(move |db| outgoing(db, &root, uid, &a))
+                .await?,
+        )
+        .into_response()),
+        "DELETE" => {
+            app.store
+                .enqueue(move |c| {
+                    let tx = c.transaction()?;
+                    allowed(fs::id(&tx, uid, &a.path)? == a.id)?;
+                    tx.execute("DELETE FROM shares WHERE file=?", [a.id])?;
+                    audit(&tx, &root, &actor, "share:revoked_all", &a.path)?;
+                    tx.commit()?;
+                    Ok(())
+                })
+                .await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        _ => Ok(error(405, "Метод недоступен")),
+    }
+}
+
 pub async fn grants(app: &App, who: &auth::Identity, a: Args, req: Request) -> Result<Response> {
     let uid = who.uid;
     let method = req.method().to_string();
@@ -77,14 +238,14 @@ pub async fn grants(app: &App, who: &auth::Identity, a: Args, req: Request) -> R
     let actor = who.name.clone();
     if req.uri().path() == "/api/received" && method == "GET" {
         let result=store.read(move|db|{
- let mut q=db.prepare("SELECT s.id,u.name,f.size,f.mtime FROM shares s JOIN files f ON f.id=s.file JOIN users u ON u.id=f.owner WHERE s.token IS NULL AND (s.uid=?1 OR s.gid IN (SELECT gid FROM members WHERE uid=?1)) ORDER BY f.path,s.id")?;
+ let mut q=db.prepare("SELECT s.id,u.name,f.size,f.mtime,s.gid IS NOT NULL FROM shares s JOIN files f ON f.id=s.file JOIN users u ON u.id=f.owner WHERE s.token IS NULL AND (s.uid=?1 OR s.gid IN (SELECT gid FROM members WHERE uid=?1)) ORDER BY f.path,s.id")?;
  let mut rows=q.query([uid])?;
  let mut out=Vec::new();
  while let Some(row)=rows.next()?{
  let id:i64=row.get(0)?;
  let Ok(g)=grant(db,id,uid) else{continue};
- if fs::external(&root,g.owner,&g.path){continue}
- out.push(json!({"grant":id,"rights":g.rights,"owner":row.get::<_,String>(1)?,"name":g.path.rsplit('/').next(),"path":"","dir":g.dir,"readonly":g.rights&EDIT==0,"size":row.get::<_,u64>(2)?,"modified":row.get::<_,i64>(3)?/1000000,"tags":[],"mime":mime(&g.path)}));
+ let sharing=if row.get::<_,bool>(4)? {json!({"group":true})} else {json!({"user":true})};
+ out.push(json!({"sharing":sharing,"grant":id,"rights":g.rights,"owner":row.get::<_,String>(1)?,"name":g.path.rsplit('/').next(),"path":"","dir":g.dir,"readonly":g.rights&EDIT==0,"size":row.get::<_,u64>(2)?,"modified":row.get::<_,i64>(3)?/1000000,"tags":[],"mime":mime(&g.path)}));
  }
  Ok(out)
  }).await?;
@@ -114,7 +275,7 @@ pub async fn grants(app: &App, who: &auth::Identity, a: Args, req: Request) -> R
  allowed(g.depth<8 && g.rights&RESHARE!=0 && a.path.is_empty() && spec.as_ref().is_none_or(|s|s.rights&!g.rights==0))?;
  (g.file,Some(a.grant),g.owner)
  }else{
- allowed(!fs::external(&root,uid,&a.path))?;
+ allowed(!fs::external(&root,uid,&a.path) || spec.as_ref().is_none_or(|s|s.rights==READ))?;
  (fs::id(&tx,uid,&a.path)?,None,uid)
  };
  if let Some(spec)=spec{
@@ -186,7 +347,7 @@ pub async fn scoped(
             .read(move |c| {
                 let tx = c.unchecked_transaction()?;
                 let g = grant(&tx, key, uid)?;
-                allowed(g.dir && !fs::external(&root, g.owner, &g.path))?;
+                allowed(g.dir)?;
                 a.path = relative(&g, &a.path)?;
                 let mut page = listing(&tx, &a, g.owner)?;
                 page["readonly"] = json!(g.rights & EDIT == 0);
@@ -214,7 +375,6 @@ pub async fn scoped(
             .enqueue(move |c| {
                 let g = grant(c, key, uid)?;
                 let path = relative(&g, &a.path)?;
-                allowed(!fs::external(&root, g.owner, &path))?;
                 let p = fs::file(&root.join("files").join(g.owner.to_string()), &path)?;
                 ensure!(p.is_file());
                 Ok((std::fs::File::open(p)?, path))
@@ -275,6 +435,14 @@ pub async fn links(
     req: Request,
 ) -> Result<Response> {
     let uid = who.uid;
+    if req.method() == "GET" {
+        let link=app.store.read(move|db|{
+            let (token,mode):(String,i64)=db.query_row("SELECT s.token,s.rights FROM shares s JOIN files f ON f.id=s.file WHERE f.owner=? AND f.path=? AND s.token IS NOT NULL AND (s.expires IS NULL OR s.expires>unixepoch())",params![uid,path],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let prefix=if mode==REQUEST {"request"} else {"s"};
+            Ok(json!({"url":format!("/{prefix}/{token}")}))
+        }).await?;
+        return Ok(Json(link).into_response());
+    }
     let delete = req.method() == "DELETE";
     let raw = axum::body::to_bytes(req.into_body(), 8192).await?;
     let spec: LinkSpec = if raw.is_empty() {
@@ -283,7 +451,7 @@ pub async fn links(
         serde_json::from_slice(&raw)?
     };
     let ttl = spec.seconds.unwrap_or(86400);
-    ensure!((1..=31536000).contains(&ttl));
+    ensure!(ttl <= 31536000);
     let limit = spec.max_bytes.unwrap_or(10485760);
     let mut types = spec.types;
     if types.is_empty() {
@@ -326,18 +494,19 @@ pub async fn links(
  let tx=c.transaction()?;
  let f=fs::id(&tx,uid,&path)?;
  let p=fs::file(&root.join("files").join(uid.to_string()),&path)?;
- allowed(!fs::external(&root,uid,&path))?;
+ allowed(delete || !spec.request || !fs::external(&root,uid,&path))?;
  tx.execute("DELETE FROM shares WHERE file=? AND token IS NOT NULL",[f])?;
  let mut url=String::new();
+ let expires=(!delete && ttl!=0).then(||now()+ttl);
  if !delete{
- ensure!(if spec.request{p.is_dir()}else{p.is_file()});
- let rights=if spec.request{REQUEST}else if spec.no_download{PREVIEW}else{READ};
+ ensure!(if spec.request{p.is_dir()}else{p.is_file() || (p.is_dir() && !spec.no_download)});
+ let rights=if spec.request{REQUEST}else if p.is_dir(){FOLDER}else if spec.no_download{PREVIEW}else{READ};
  let token=Uuid::new_v4().simple().to_string();
- tx.execute("INSERT INTO shares(file,token,rights,expires,hash,issuer,max_bytes,types) VALUES(?,?,?,?,?,?,?,?)",params![f,token,rights,now()+ttl,hash,uid,limit,types.join(",")])?;
+ tx.execute("INSERT INTO shares(file,token,rights,expires,hash,issuer,max_bytes,types) VALUES(?,?,?,?,?,?,?,?)",params![f,token,rights,expires,hash,uid,limit,types.join(",")])?;
  url=if spec.request{format!("/request/{token}")}else{format!("/s/{token}")};
  }
  audit(&tx,&root,&uid.to_string(),"share:changed",&path)?;
- tx.commit()?;Ok(json!({"url":url,"expires":now()+ttl}))
+ tx.commit()?;Ok(json!({"url":url,"expires":expires}))
  }).await?;
     Ok(Json(result).into_response())
 }
@@ -350,8 +519,81 @@ struct Link {
     types: String,
 }
 fn lookup(db: &Connection, token: &str) -> Result<Link> {
-    Ok(db.query_row("SELECT f.owner,f.path,s.rights,s.hash,coalesce(s.max_bytes,0),coalesce(s.types,'') FROM shares s JOIN files f ON f.id=s.file WHERE s.token=? AND s.expires>unixepoch() AND f.path NOT LIKE '/%'",[token],|r|Ok(Link{owner:r.get(0)?,path:r.get(1)?,rights:r.get(2)?,hash:r.get(3)?,limit:r.get(4)?,types:r.get(5)?}))?)
+    Ok(db.query_row("SELECT f.owner,f.path,s.rights,s.hash,coalesce(s.max_bytes,0),coalesce(s.types,'') FROM shares s JOIN files f ON f.id=s.file WHERE s.token=? AND (s.expires IS NULL OR s.expires>unixepoch()) AND f.path NOT LIKE '/%'",[token],|r|Ok(Link{owner:r.get(0)?,path:r.get(1)?,rights:r.get(2)?,hash:r.get(3)?,limit:r.get(4)?,types:r.get(5)?}))?)
 }
+fn folder_page(
+    db: &Connection,
+    owner: i64,
+    path: &str,
+    sub: &str,
+    offset: usize,
+) -> Result<Response> {
+    use std::fmt::Write;
+    const PAGE: usize = 100;
+    let args = Args {
+        path: path.into(),
+        offset,
+        limit: PAGE,
+        ..Default::default()
+    };
+    let page = listing(db, &args, owner)?;
+    let items = page["items"].as_array().unwrap();
+    let name = path.rsplit('/').next().unwrap();
+    let mut html = format!("<h1>{}</h1>", dav::xml(name));
+    if !sub.is_empty() {
+        write!(
+            html,
+            "<nav><a href=\"?path={}\">← На уровень выше</a></nav>",
+            dav::encode(cloud_core::parent(sub))
+        )?;
+    }
+    html.push_str("<section>");
+    if items.is_empty() {
+        html.push_str("<p>Нет файлов на этой странице</p>");
+    }
+    for item in items {
+        let name = item["name"].as_str().unwrap();
+        let target = dav::encode(&join(sub, name));
+        let (class, action) = if item["dir"] == true {
+            ("folder", "Открыть")
+        } else {
+            ("file", "Скачать")
+        };
+        write!(
+            html,
+            r#"<a class="{class}" href="?path={target}"><i></i><span>{}</span><small>{action}</small></a>"#,
+            dav::xml(name)
+        )?;
+    }
+    html.push_str("</section><nav>");
+    let current = dav::encode(sub);
+    if offset > 0 {
+        write!(
+            html,
+            r#"<a href="?path={current}&amp;offset={}">← Назад</a>"#,
+            offset.saturating_sub(PAGE)
+        )?;
+    }
+    write!(
+        html,
+        "Страница {} · Всего {}",
+        offset / PAGE + 1,
+        page["total"]
+    )?;
+    if page["more"] == true {
+        write!(
+            html,
+            r#"<a href="?path={current}&amp;offset={}">Далее →</a>"#,
+            offset + PAGE
+        )?;
+    }
+    html.push_str("</nav>");
+    Ok(([
+        ("referrer-policy","no-referrer"),
+        ("content-security-policy","default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"),
+    ], Html(include_str!("../../web/shared.html").replace("<!--content-->",&html))).into_response())
+}
+
 pub async fn public(app: &App, a: Args, req: Request) -> Result<Response> {
     let route = req.uri().path();
     let form = route.starts_with("/request/");
@@ -368,7 +610,7 @@ pub async fn public(app: &App, a: Args, req: Request) -> Result<Response> {
     let key = token.clone();
     let info = app.store.read(move |c| lookup(c, &key)).await?;
     let root = app.store.root.clone();
-    allowed(!fs::external(&root, info.owner, &info.path))?;
+    allowed(info.rights != REQUEST || !fs::external(&root, info.owner, &info.path))?;
     if form {
         allowed(info.rights == REQUEST && req.method() == "GET")?;
         let mut r = Html(include_str!("../../web/request.html")).into_response();
@@ -436,18 +678,43 @@ pub async fn public(app: &App, a: Args, req: Request) -> Result<Response> {
             .await?;
         return Ok(StatusCode::CREATED.into_response());
     }
-    allowed(req.method() == "GET" && matches!(info.rights, READ | PREVIEW))?;
-    let (file, path) = app
+    allowed(req.method() == "GET" && matches!(info.rights, READ | PREVIEW | FOLDER))?;
+    let sub = clean(&a.path)?;
+    allowed(sub.is_empty() || info.rights == FOLDER)?;
+    enum Target {
+        Page(Response),
+        File(std::fs::File, String),
+    }
+    let target = app
         .store
-        .enqueue(move |c| {
-            let link = lookup(c, &token)?;
-            let p = fs::file(&root.join("files").join(link.owner.to_string()), &link.path)?;
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let link = lookup(&tx, &token)?;
+            let base = root.join("files").join(link.owner.to_string());
+            let path = clean(&join(&link.path, &sub))?;
+            let p = fs::file(&base, &path)?;
+            if link.rights == FOLDER {
+                ensure!(fs::file(&base, &link.path)?.is_dir());
+                if p.is_dir() {
+                    return Ok(Target::Page(folder_page(
+                        &tx, link.owner, &path, &sub, a.offset,
+                    )?));
+                }
+            }
             ensure!(p.is_file());
-            Ok((std::fs::File::open(p)?, link.path))
+            Ok(Target::File(std::fs::File::open(p)?, path))
         })
         .await?;
+    let (file, path) = match target {
+        Target::Page(page) => return Ok(page),
+        Target::File(file, path) => (file, path),
+    };
     if info.rights == PREVIEW {
         allowed(!a.download)?;
+        if let Some(kind) = cloud_core::camera_mime(&path) {
+            let jpeg = app.camera.render(app, file, kind).await?;
+            return Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response());
+        }
         let slot = app
             .cpu
             .clone()
@@ -511,14 +778,14 @@ fn validate_upload(mut f: std::fs::File, ext: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn media_scopes(c: &Connection, uid: i64, root: &std::path::Path) -> Result<Value> {
+pub(super) fn media_scopes(c: &Connection, uid: i64) -> Result<Value> {
     let mut q=c.prepare("SELECT id FROM shares WHERE token IS NULL AND (uid=?1 OR gid IN (SELECT gid FROM members WHERE uid=?1))")?;
     let ids = q.query_map([uid], |r| r.get::<_, i64>(0))?;
     let mut out = Vec::new();
     for id in ids {
         let id = id?;
         if let Ok(g) = grant(c, id, uid) {
-            if g.owner != uid && !fs::external(root, g.owner, &g.path) {
+            if g.owner != uid {
                 out.push(json!([id, g.owner, g.path, g.dir]))
             }
         }
@@ -530,5 +797,46 @@ pub(super) fn media_target(c: &Connection, uid: i64, key: i64, sub: &str) -> Res
         return Ok((uid, sub.to_owned()));
     }
     let g = grant(c, key, uid)?;
+    Ok((g.owner, relative(&g, sub)?))
+}
+
+// Resolve a stored file ID against the *current* grant. A recipient must never
+// see the owner's ancestors, even after a rename or a change of folder scope.
+pub(super) fn duplicate_path(
+    db: &Connection,
+    uid: i64,
+    key: i64,
+    owner: i64,
+    path: &str,
+) -> Result<String> {
+    if key == 0 {
+        allowed(uid == owner)?;
+        return Ok(path.to_owned());
+    }
+    let g = grant(db, key, uid)?;
+    allowed(g.owner == owner)?;
+    if g.dir {
+        Ok(path
+            .strip_prefix(&format!("{}/", g.path))
+            .ok_or_else(|| anyhow::anyhow!("forbidden"))?
+            .to_owned())
+    } else {
+        allowed(path == g.path)?;
+        Ok(String::new())
+    }
+}
+
+pub(super) fn upload_target(
+    db: &Connection,
+    uid: i64,
+    key: i64,
+    sub: &str,
+) -> Result<(i64, String)> {
+    if key == 0 {
+        ensure!(!sub.is_empty());
+        return Ok((uid, sub.to_owned()));
+    }
+    let g = grant(db, key, uid)?;
+    allowed(g.rights & EDIT != 0 && (!g.dir || !sub.is_empty()))?;
     Ok((g.owner, relative(&g, sub)?))
 }

@@ -14,6 +14,9 @@ pub struct Identity {
 }
 #[derive(Clone)]
 pub struct Session {
+    // Separate from the bearer cookie and CSRF secret. Safe to display to admins.
+    pub public_id: String,
+    pub created: u64,
     pub who: Identity,
     pub csrf: String,
     pub expires: u64,
@@ -56,11 +59,14 @@ fn otp(name: &str, secret: &str) -> Result<TOTP> {
         name.into(),
     )?)
 }
-pub(super) fn valid_otp(name: &str, secret: &str, code: &str) -> bool {
-    code.len() == 6
-        && otp(name, secret)
-            .and_then(|t| Ok(t.check_current(code)?))
-            .unwrap_or(false)
+pub(super) fn otp_step(name: &str, secret: &str, code: &str) -> Option<u64> {
+    if code.len() != 6 {
+        return None;
+    }
+    let mut t = otp(name, secret).ok()?;
+    t.skew = 0;
+    let step = now() / 30;
+    (step - 1..=step + 1).find(|n| t.check(code, n * 30))
 }
 async fn verify_token(s: &Store, uid: i64, token: &str) -> Result<bool> {
     let Some(id) = decode_header(token)
@@ -92,6 +98,7 @@ pub async fn authenticate(
     authorization: String,
     code: String,
     dav: bool,
+    device: Option<Vec<u8>>,
 ) -> Result<Option<Identity>> {
     let Some(decoded) = authorization
         .strip_prefix("Basic ")
@@ -155,8 +162,13 @@ pub async fn authenticate(
         })
     })
     .await?;
-    if !ok || secret.as_ref().is_some_and(|s| !valid_otp(name, s, &code)) {
+    if !ok {
         return Ok(None);
+    }
+    if let Some(secret) = secret {
+        if !security::factor(app, uid, name.to_owned(), secret, code, device).await? {
+            return Ok(None);
+        }
     }
     Ok(Some(who))
 }
@@ -176,9 +188,12 @@ pub fn login(app: &App, who: Identity) -> Result<Response> {
         return Ok(busy());
     }
     let ttl = app.cfg.session_seconds;
+    let created = now();
     let sess = Session {
+        public_id: Uuid::new_v4().simple().to_string(),
+        created,
         who,
-        expires: now() + ttl,
+        expires: created + ttl,
         csrf: Uuid::new_v4().simple().to_string(),
         pending: None,
     };
@@ -191,13 +206,147 @@ pub fn login(app: &App, who: Identity) -> Result<Response> {
     Ok(r)
 }
 fn details(s: &Session) -> Response {
-    Json(json!({"user":s.who.name,"admin":s.who.admin,"totp":s.who.totp,"csrf":s.csrf,"expires":s.expires})).into_response()
+    Json(json!({"camera_uid":s.who.uid.to_string(),"user":s.who.name,"admin":s.who.admin,"backup_settings":s.who.admin && std::env::var_os("CLOUD_BACKUP_HELPER").is_some(),"totp":s.who.totp,"csrf":s.csrf,"expires":s.expires})).into_response()
 }
-async fn input<T: serde::de::DeserializeOwned>(req: Request) -> Result<T> {
+pub(super) async fn input<T: serde::de::DeserializeOwned>(req: Request) -> Result<T> {
     Ok(serde_json::from_slice(
         &axum::body::to_bytes(req.into_body(), 8192).await?,
     )?)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current_password: String,
+    new_password: String,
+    #[serde(default)]
+    code: String,
+}
+
+fn signed_out() -> Response {
+    (
+        [(
+            header::SET_COOKIE,
+            "session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        )],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response()
+}
+
+async fn change_password(
+    app: &App,
+    session_key: String,
+    who: Identity,
+    req: Request,
+) -> Result<Response> {
+    let Ok(PasswordChange {
+        current_password,
+        new_password,
+        code,
+    }) = input(req).await
+    else {
+        return Ok(error(400, "Проверьте поля формы"));
+    };
+    if new_password.chars().count() < 12 || new_password.len() > 1024 {
+        return Ok(error(
+            400,
+            "Новый пароль должен содержать минимум 12 символов и занимать до 1024 байт",
+        ));
+    }
+    if new_password == current_password {
+        return Ok(error(400, "Новый пароль должен отличаться от текущего"));
+    }
+    let uid = who.uid;
+    let actor = who.name;
+    let (old, secret) = app
+        .store
+        .read(move |db| {
+            Ok(
+                db.query_row("SELECT hash,totp FROM users WHERE id=?", [uid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?,
+            )
+        })
+        .await?;
+    if secret
+        .as_ref()
+        .is_some_and(|s| otp_step(&actor, s, &code).is_none())
+    {
+        return Ok(error(403, "Проверьте текущий пароль и код 2FA"));
+    }
+    let Ok(permit) = app.cpu.clone().try_acquire_owned() else {
+        return Ok(busy());
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _permit = permit;
+        let argon = Argon2::default();
+        if argon
+            .verify_password(current_password.as_bytes(), &PasswordHash::new(&old)?)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes())?;
+        let hash = argon
+            .hash_password(new_password.as_bytes(), &salt)?
+            .to_string();
+        Ok(Some((old, hash, current_password)))
+    })
+    .await??;
+    let Some((old, hash, current)) = result else {
+        return Ok(error(403, "Проверьте текущий пароль"));
+    };
+    let root = app.store.root.clone();
+    let sessions = app.sessions.clone();
+    // A login that verified the old hash must finish before session revocation.
+    let guard = app.password_gate.clone().write_owned().await;
+    let changed = app
+        .store
+        .enqueue(move |db| {
+            let _guard = guard;
+            if !sessions
+                .lock()
+                .unwrap()
+                .get(&session_key)
+                .is_some_and(|s| s.expires > now() && s.who.uid == uid)
+            {
+                return Ok(false);
+            }
+            let tx = db.transaction()?;
+            if let Some(ref secret) = secret {
+                if !security::consume(&tx, uid, &actor, secret, &code)? {
+                    return Ok(false);
+                }
+            }
+            if tx.execute(
+                "UPDATE users SET hash=? WHERE id=? AND hash=? AND totp IS ?",
+                params![hash, uid, old, secret],
+            )? != 1
+            {
+                return Ok(false);
+            }
+            security::invalidate(&tx, uid)?;
+            cloud_storage::audit(&tx, &root, &actor, "account:password_changed", "")?;
+            tx.commit()?;
+            sessions.lock().unwrap().retain(|_, s| s.who.uid != uid);
+            if uid == 1 {
+                let file = root.join("initial-password");
+                if std::fs::read_to_string(&file).is_ok_and(|v| v.trim_end() == current)
+                    && std::fs::remove_file(file).is_err()
+                {
+                    tracing::warn!("could not remove expired bootstrap password");
+                }
+            }
+            Ok(true)
+        })
+        .await?;
+    Ok(if changed {
+        signed_out()
+    } else {
+        error(409, "Данные учётной записи изменились. Войдите заново")
+    })
+}
+
 pub async fn account(
     app: &App,
     session_key: String,
@@ -215,15 +364,9 @@ pub async fn account(
         ("GET", "/api/session") => Ok(details(&s)),
         ("POST", "/api/logout") => {
             app.sessions.lock().unwrap().remove(&session_key);
-            Ok((
-                [(
-                    header::SET_COOKIE,
-                    "session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
-                )],
-                StatusCode::NO_CONTENT,
-            )
-                .into_response())
+            security::forget(app, uid, security::cookie(&req), signed_out()).await
         }
+        ("POST", "/api/password") => change_password(app, session_key, s.who, req).await,
         ("GET", "/api/tokens") => {
             let rows=store.read(move|db|{
  let mut q=db.prepare("SELECT id,label,expires FROM app_tokens WHERE uid=? AND expires>unixepoch() ORDER BY id DESC")?;
@@ -240,10 +383,21 @@ pub async fn account(
                     && !spec.label.trim().is_empty()
                     && spec.label.len() <= 128
             );
+            let guard = app.password_gate.clone().read_owned().await;
+            let sessions = app.sessions.clone();
             let exp = now() + days * 86400;
             let result = store
                 .enqueue(move |c| {
                     let tx = c.transaction()?;
+                    let _guard = guard;
+                    ensure!(
+                        sessions
+                            .lock()
+                            .unwrap()
+                            .get(&session_key)
+                            .is_some_and(|v| v.expires > now() && v.who.uid == uid),
+                        "forbidden"
+                    );
                     let (id, key) = tx.query_row(
                         "INSERT INTO app_tokens(uid,label,expires) VALUES(?,?,?) RETURNING id,key",
                         params![uid, spec.label, exp],
@@ -318,12 +472,29 @@ pub async fn account(
                     })
                     .await?
             };
-            if !valid_otp(&actor, &secret, &code) {
-                return Ok(error(403, "Неверный код"));
-            }
-            store
+            let guard = app.password_gate.clone().write_owned().await;
+            let sessions = app.sessions.clone();
+            let changed = store
                 .enqueue(move |c| {
                     let tx = c.transaction()?;
+                    let _guard = guard;
+                    if !sessions
+                        .lock()
+                        .unwrap()
+                        .get(&session_key)
+                        .is_some_and(|v| v.expires > now() && v.who.uid == uid)
+                    {
+                        return Ok(false);
+                    }
+                    if (enable && code.len() != 6)
+                        || !security::consume(&tx, uid, &actor, &secret, &code)?
+                    {
+                        return Ok(false);
+                    }
+                    if !enable {
+                        tx.execute("DELETE FROM otp_steps WHERE uid=?", [uid])?;
+                    }
+                    security::invalidate(&tx, uid)?;
                     let rows = if enable {
                         tx.execute(
                             "UPDATE users SET totp=? WHERE id=? AND totp IS NULL",
@@ -349,16 +520,29 @@ pub async fn account(
                         "",
                     )?;
                     tx.commit()?;
-                    Ok(())
+                    sessions.lock().unwrap().retain(|_, s| s.who.uid != uid);
+                    Ok(true)
                 })
                 .await?;
-            app.sessions
-                .lock()
-                .unwrap()
-                .retain(|_, session| session.who.uid != uid);
+            if !changed {
+                return Ok(error(403, "Неверный или использованный код"));
+            }
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        ("POST", "/api/users") if s.who.admin => {
+        _ => Ok(error(403, "Недостаточно прав")),
+    }
+}
+
+pub async fn mutate_admin(app: &App, session: Session, req: Request) -> Result<Response> {
+    let store = &app.store;
+    let root = store.root.clone();
+    let actor = session.who.name.clone();
+    let uid = session.who.uid;
+    let sessions = app.sessions.clone();
+    let route = req.uri().path().to_owned();
+    let method = req.method().to_string();
+    match (method.as_str(), route.as_str()) {
+        ("POST", "/api/users") => {
             let CreateUser { name, password } = input(req).await?;
             ensure!(cloud_core::user(&name) && (12..=1024).contains(&password.len()));
             let permit = app
@@ -377,6 +561,11 @@ pub async fn account(
             let id = store
                 .enqueue(move |c| {
                     let tx = c.transaction()?;
+                    ensure!(
+                        admin::authorized(&tx, uid, &actor)?
+                            && admin::live(&sessions.lock().unwrap(), &session),
+                        "forbidden"
+                    );
                     let id = tx.add_user(&name, &hash)?;
                     let dir = root.join("files").join(id.to_string());
                     std::fs::create_dir(&dir)?;
@@ -391,19 +580,31 @@ pub async fn account(
                 .await?;
             Ok((StatusCode::CREATED, Json(json!({"id":id}))).into_response())
         }
-        ("POST" | "DELETE", "/api/groups") if s.who.admin => {
+        ("POST" | "DELETE", "/api/groups") => {
             let Member { group, user } = input(req).await?;
             ensure!(cloud_core::user(&group) && cloud_core::user(&user));
-            store.enqueue(move|c|{
- let tx=c.transaction()?;
- let member:i64=tx.query_row("SELECT id FROM users WHERE name=?",[&user],|r|r.get(0))?;
- if method=="POST"{
- tx.execute("INSERT OR IGNORE INTO groups(name) VALUES(?)",[&group])?;
- tx.execute("INSERT OR IGNORE INTO members(uid,gid) SELECT ?,id FROM groups WHERE name=?",params![member,group])?;
- }else{tx.execute("DELETE FROM members WHERE uid=? AND gid=(SELECT id FROM groups WHERE name=?)",params![member,group])?;}
- cloud_storage::audit(&tx,&root,&actor,if method=="POST"{"group:added"}else{"group:removed"},&format!("{group}/{user}"))?;
- tx.commit()?;Ok(())
- }).await?;
+            store.enqueue(move |c| {
+                let tx = c.transaction()?;
+                ensure!(admin::authorized(&tx, uid, &actor)? && admin::live(&sessions.lock().unwrap(), &session), "forbidden");
+                let member: i64 = tx.query_row("SELECT id FROM users WHERE name=?", [&user], |r| r.get(0))?;
+                let event = if method == "POST" {
+                    tx.execute("INSERT OR IGNORE INTO groups(name) VALUES(?)", [&group])?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO members(uid,gid) SELECT ?,id FROM groups WHERE name=?",
+                        params![member, group],
+                    )?;
+                    "group:added"
+                } else {
+                    tx.execute(
+                        "DELETE FROM members WHERE uid=? AND gid=(SELECT id FROM groups WHERE name=?)",
+                        params![member, group],
+                    )?;
+                    "group:removed"
+                };
+                cloud_storage::audit(&tx, &root, &actor, event, &format!("{group}/{user}"))?;
+                tx.commit()?;
+                Ok(())
+            }).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         _ => Ok(error(403, "Недостаточно прав")),
@@ -418,7 +619,11 @@ pub async fn throttle(
     next: axum::middleware::Next,
 ) -> Response {
     let auth = req.headers().contains_key(header::AUTHORIZATION)
-        || req.uri().path().starts_with("/api/totp");
+        || req.uri().path().starts_with("/api/totp")
+        || matches!(
+            req.uri().path(),
+            "/api/password" | "/api/reset" | "/api/recovery" | "/api/devices"
+        );
     if !auth {
         return next.run(req).await;
     }

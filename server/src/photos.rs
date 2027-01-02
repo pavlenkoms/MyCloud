@@ -1,13 +1,11 @@
 use super::*;
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
-use tokio::process::Command;
 
 pub async fn list(app: &App, uid: i64, a: Args) -> Result<Response> {
-    let root = app.store.root.clone();
     let result=app.store.read(move|db|{
  let tx=db.unchecked_transaction()?;
- let permissions=sharing::media_scopes(&tx,uid,&root)?.to_string();
+ let permissions=sharing::media_scopes(&tx,uid)?.to_string();
  let limit=if a.limit==0{100}else{a.limit.min(200)};
  // A recipient sees the relative path beneath the grant, never the owner's ancestors.
  let mut stmt=tx.prepare("WITH scopes AS (
@@ -27,7 +25,7 @@ pub async fn list(app: &App, uid: i64, a: Args) -> Result<Response> {
  GROUP BY v.id ORDER BY day DESC,v.mtime DESC,v.id DESC LIMIT ?6 OFFSET ?7)
  SELECT page.*,f.path FROM page JOIN files f ON f.id=page.id ORDER BY day DESC,page.mtime DESC,page.id DESC")?;
  let mut total=0usize;
- let rows=stmt.query_map(params![permissions,uid,a.q.to_lowercase(),a.date,a.gps,limit,a.offset],|r|{
+ let mut rows=stmt.query_map(params![permissions,uid,a.q.to_lowercase(),a.date,a.gps,limit,a.offset],|r|{
  total=r.get(10)?;
  let full:String=r.get(11)?;
  Ok(json!({"id":r.get::<_,i64>(0)?,"name":full.rsplit('/').next(),"path":r.get::<_,String>(1)?,"size":r.get::<_,u64>(2)?,"modified":r.get::<_,i64>(3)?/1000000,"grant":r.get::<_,i64>(4)?,"mime":r.get::<_,String>(5)?,"date":r.get::<_,Option<String>>(6)?,"lat":r.get::<_,Option<f64>>(7)?,"lon":r.get::<_,Option<f64>>(8)?,"place":r.get::<_,Option<String>>(9)?,"dir":false}))
@@ -36,12 +34,49 @@ pub async fn list(app: &App, uid: i64, a: Args) -> Result<Response> {
     let mut first=stmt.query(params![permissions,uid,a.q.to_lowercase(),a.date,a.gps,1,0])?;
     if let Some(row)=first.next()? {total=row.get(10)?;}
  }
+ sharing::indicators(&tx,uid,&mut rows)?;
  let more=total>a.offset.saturating_add(limit);
  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM media_pending JOIN files ON file=id WHERE owner=?)",[uid],|r|r.get(0))?;
  Ok(json!({"items":rows,"more":more,"pending":pending,"total":total}))
  }).await?;
     Ok(Json(result).into_response())
 }
+pub async fn metadata(app: &App, uid: i64, a: Args, full: bool) -> Result<Response> {
+    let root = app.store.root.clone();
+    let (file, target, sub) = app
+        .store
+        .read(move |db| {
+            let tx = db.unchecked_transaction()?;
+            let (owner, path) = sharing::media_target(&tx, uid, a.grant, &a.path)?;
+            ensure!(mime(&path).starts_with("image/"), "invalid type");
+            let p = fs::file(&root.join("files").join(owner.to_string()), &path)?;
+            ensure!(p.metadata()?.is_file(), "invalid type");
+            Ok((std::fs::File::open(p)?, (owner, path), a.path))
+        })
+        .await?;
+    let m = tokio::task::spawn_blocking(move || cloud_media::details(file)).await??;
+    // A grant can be revoked while a cold archive read is in flight.
+    if a.grant != 0 {
+        app.store
+            .read(move |db| {
+                let tx = db.unchecked_transaction()?;
+                ensure!(
+                    sharing::media_target(&tx, uid, a.grant, &sub)? == target,
+                    "forbidden"
+                );
+                Ok(())
+            })
+            .await?;
+    }
+    let body = if full {
+        json!({"captured_at":m.captured_at,"offset":m.offset,"camera":m.camera,"lens":m.lens,
+               "gps":m.coordinates.map(|(lat,lon)|json!({"lat":lat,"lon":lon,"place":m.place}))})
+    } else {
+        json!({"captured_at":m.captured_at})
+    };
+    Ok(Json(body).into_response())
+}
+
 struct Source {
     id: i64,
     version: (i64, i64, i64),
@@ -49,15 +84,13 @@ struct Source {
     file: std::fs::File,
     cached: Option<Vec<u8>>,
 }
-async fn source(app: &App, uid: i64, a: Args) -> Result<Source> {
+async fn source(app: &App, uid: i64, a: &Args) -> Result<Source> {
     let root = app.store.root.clone();
+    let (grant, sub) = (a.grant, a.path.clone());
     app.store
         .read(move |db| {
             let c = db.unchecked_transaction()?;
-            let (owner, path) = sharing::media_target(&c, uid, a.grant, &a.path)?;
-            if a.grant != 0 {
-                ensure!(!fs::external(&root, owner, &path), "forbidden");
-            }
+            let (owner, path) = sharing::media_target(&c, uid, grant, &sub)?;
             let p = fs::file(&root.join("files").join(owner.to_string()), &path)?;
             ensure!(p.is_file());
             let file = std::fs::File::open(p)?;
@@ -83,115 +116,62 @@ async fn source(app: &App, uid: i64, a: Args) -> Result<Source> {
         })
         .await
 }
-async fn video(app: &App, file: std::fs::File, mime: &str, poster: bool) -> Result<std::fs::File> {
-    let _slot = app
-        .video
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| anyhow::anyhow!("queue full"))?;
-    let format = match mime {
-        "video/mp4" | "video/quicktime" => "mov",
-        "video/webm" => "matroska",
-        "video/ogg" => "ogg",
-        _ => anyhow::bail!("unsupported video"),
-    };
-    let path = tempfile::NamedTempFile::new_in(app.store.root.join("tmp"))?;
-    let program = std::env::var_os("CLOUD_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
-    let mut cmd = Command::new(program);
-    cmd.kill_on_drop(true)
-        .stdin(file)
-        .stderr(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .args([
-            "-nostdin",
-            "-y",
-            "-v",
-            "error",
-            "-max_alloc",
-            "134217728",
-            "-protocol_whitelist",
-            "file",
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-f",
-            format,
-            "-i",
-            "/dev/stdin",
-            "-map",
-            "0:v:0",
-            "-map_metadata",
-            "-1",
-            "-threads",
-            "1",
-        ]);
-    if poster {
-        cmd.args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=480:480:force_original_aspect_ratio=decrease",
-            "-f",
-            "mjpeg",
-        ]);
-    } else {
-        cmd.args([
-            "-map",
-            "0:a:0?",
-            "-vf",
-            "scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-            "-fs",
-            "2147483648",
-            "-f",
-            "mp4",
-        ]);
-    }
-    let status = tokio::time::timeout(
-        Duration::from_secs(if poster { 20 } else { 600 }),
-        cmd.arg(path.path()).status(),
-    )
-    .await??;
-    ensure!(
-        status.success() && path.as_file().metadata()?.len() > 0,
-        "transcode failed"
-    );
-    Ok(path.reopen()?)
-}
 pub async fn render(
     app: &App,
     uid: i64,
     a: Args,
-    poster: bool,
+    conversion: Option<Request>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<Response> {
+    let _admission = if conversion.is_none() {
+        Some(
+            app.preview
+                .requests
+                .try_acquire()
+                .map_err(|_| anyhow::anyhow!("queue full"))?,
+        )
+    } else {
+        None
+    };
     let Source {
         id,
         version,
         kind,
         file,
         cached,
-    } = source(app, uid, a).await?;
-    if !poster {
-        let result = video(app, file, &kind, false).await?;
-        let len = result.metadata()?.len();
-        let mut r = Body::from_stream(tokio_util::io::ReaderStream::new(
-            tokio::fs::File::from_std(result),
-        ))
-        .into_response();
+    } = source(app, uid, &a).await?;
+    // Cold derivatives may outlive a grant or replacement of its target.
+    let check = || async {
+        if a.grant != 0 {
+            let current = source(app, uid, &a).await?;
+            ensure!(current.id == id && current.version == version, "forbidden");
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let render_video = async |file, poster| {
+        let work = app.video.run(app, file, &kind, poster);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => {
+                    let output = result?;
+                    if !poster {check().await?;}
+                    return Ok::<_,anyhow::Error>(output);
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)), if a.grant != 0 => check().await?,
+            }
+        }
+    };
+    if let Some(req) = conversion {
+        let result = render_video(file, false).await?;
+        let mut r = tower_http::services::ServeFile::new(result.path())
+            .try_call(req)
+            .await?
+            .map(Body::new);
         r.headers_mut()
             .insert(header::CONTENT_TYPE, "video/mp4".parse()?);
-        r.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, "private, no-store".parse()?);
         return Ok(hold(r, permit));
     }
     let cached = cached
@@ -201,8 +181,10 @@ pub async fn render(
     let bytes = if let Some(data) = cached {
         data
     } else {
-        let data = if kind.starts_with("video/") {
-            let mut out = video(app, file, &kind, true).await?;
+        let data = if matches!(kind.as_str(), "image/heic" | "image/heif" | "image/x-raw") {
+            app.camera.render(app, file, &kind).await?
+        } else if kind.starts_with("video/") {
+            let mut out = render_video(file, true).await?.reopen()?;
             let mut jpg = Vec::new();
             std::io::Read::read_to_end(&mut out, &mut jpg)?;
             jpg
@@ -210,7 +192,12 @@ pub async fn render(
             // Reading a cold archive file must not monopolize a CPU slot.
             let handlers = app.handlers.clone();
             let input = if version.1 <= 16 * 1024 * 1024 && handlers.can_prefetch(&kind) {
-                let buffer = app.prefetch.clone().acquire_owned().await?;
+                let buffer = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    app.preview.acquire(preview::Slot::Buffer),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("queue full"))?;
                 let start = Instant::now();
                 let loaded = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                     let mut data = vec![0; version.1 as usize];
@@ -219,15 +206,23 @@ pub async fn render(
                     Ok((buffer, data))
                 })
                 .await??;
-                app.metrics.thumb_read(start.elapsed());
+                let elapsed = start.elapsed();
+                app.preview.read(elapsed);
+                app.metrics.thumb_read(elapsed);
                 Ok(loaded)
             } else {
                 Err(file)
             };
-            let slot =
-                tokio::time::timeout(Duration::from_secs(2), app.cpu.clone().acquire_owned())
+            let slot = tokio::time::timeout(Duration::from_secs(2), async {
+                let worker = app.preview.acquire(preview::Slot::Decode).await;
+                app.cpu
+                    .clone()
+                    .acquire_owned()
                     .await
-                    .map_err(|_| anyhow::anyhow!("queue full"))??;
+                    .map(|cpu| (worker, cpu))
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("queue full"))??;
             let metrics = app.metrics.clone();
             tokio::task::spawn_blocking(move || {
                 let _slot = slot;
@@ -241,6 +236,7 @@ pub async fn render(
             })
             .await??
         };
+        check().await?;
         let data = axum::body::Bytes::from(data);
         app.thumbs.insert((id, version), data.clone());
         data
@@ -275,7 +271,7 @@ pub async fn batch(app: &App, uid: i64, req: Request) -> Result<Response> {
                         .clone()
                         .try_acquire_owned()
                         .map_err(|_| anyhow::anyhow!("queue full"))?;
-                    let res = render(&app, uid, item, true, permit).await?;
+                    let res = render(&app, uid, item, None, permit).await?;
                     Ok::<_, anyhow::Error>(
                         axum::body::to_bytes(res.into_body(), 2 * 1024 * 1024).await?,
                     )
@@ -287,6 +283,8 @@ pub async fn batch(app: &App, uid: i64, req: Request) -> Result<Response> {
                         let code = match e.to_string().as_str() {
                             "queue full" => 503,
                             "forbidden" => 403,
+                            "invalid type" => 415,
+                            "too large" => 413,
                             "Query returned no rows" => 404,
                             _ => 400,
                         };

@@ -137,7 +137,7 @@ def window(root):
         assert stats()["index"]["trigger"]=="event"
         print("UTC window and notify outside window OK")
 
-def bench(root):
+def bulk_fixture(root):
     import struct
     ff=base/"current/ffmpeg.sh"
     sample=root/"fixture.jpg"
@@ -146,7 +146,15 @@ def bench(root):
     # EXIF orientation 6, clockwise.
     tag=b"Exif\0\0II*\0"+struct.pack("<IHHHIH",8,1,274,3,1,6)+bytes(6)
     jpg=raw[:2]+b"\xff\xe1"+struct.pack(">H",len(tag)+2)+tag+raw[2:]
+    return jpg
+
+def bench(root, regression=False):
+    jpg=bulk_fixture(root)
     print("JPEG bytes",len(jpg),"cores",cores)
+    if regression:
+        import hashlib
+        print("Fixture SHA256",hashlib.sha256(jpg).hexdigest())
+        assert cores==4
     with serve(root,index_read_kib=131072,entries_per_second=10000,debounce_seconds=60):
         with request("files?path=light","POST"):pass
         with request("files?path=light/photo.jpg","PUT",jpg):pass
@@ -163,6 +171,7 @@ def bench(root):
             for job in jobs:job.result()
         print("PUT",n,stats().get("uploads"),round(clock()-t,2),"s listings",len(samples),"p95 ms",p95(samples))
         assert p95(samples)<500
+        if regression: print("PUT listing ms",json.dumps([round(v,3) for v in samples]))
         wait(lambda:get("photos?limit=1")["total"]==n+1,120)
         with request("thumb?path=light/photo.jpg") as r:
             image=r.read()
@@ -177,6 +186,7 @@ def bench(root):
         viewer=[]
         t0=clock()
         c0=cpu()
+        next_sample=t0
         with ThreadPoolExecutor(cores*2) as pool:
             jobs=[pool.submit(thumb,i) for i in range(n)]
             while not all(job.done() for job in jobs):
@@ -184,8 +194,13 @@ def bench(root):
                 start=clock()
                 with request("content?path=light/photo.jpg",headers={**session,"Range":"bytes=0-4095"}) as r:
                     assert r.status==206
-                    r.read()
+                    assert len(r.read())==4096
                 viewer.append((clock()-start)*1000)
+                if clock()>=next_sample:
+                    m=stats()
+                    print("bulk sample",round(clock()-t0,2),"decodes",m["thumbnail_work"]["decoded"],
+                          "queue",m["thumb_queue"],"cpu",m["capacity_percent"],"rss",round(rss(),2),m.get("preview"))
+                    next_sample=clock()+1
                 time.sleep(.025)
             for job in jobs:job.result()
         wait(lambda:not stats().get("thumb_queue"),15)
@@ -194,12 +209,67 @@ def bench(root):
         with sqlite3.connect(root/"data/meta.db") as db:
             persisted=db.execute("select count(*) from media where thumb is not null").fetchone()[0]
             print("Thumbnails cached",persisted)
-            assert persisted==n+1
+            # Thumbnail storage is best effort. Requests must succeed even if a cache write is skipped.
+            assert 0<persisted<=n+1
         peak=int(Path(f"/proc/{proc.pid}/status").read_text().split("VmHWM:")[1].split()[0])/1024
+        print("Bulk counters",binary.parent.name,stats().get("thumbnail_cache"),stats().get("plugins",{}).get("file_stats"))
         print("Cold JPEG",n,"seconds",round(elapsed,2),"CPU %",round(pct,2),"peak MiB",round(peak,1),"UI samples",len(samples),"list p95 ms",p95(samples),"viewer p95 ms",p95(viewer))
         assert p95(samples)<500 and p95(viewer)<500
         assert stats()["slow_requests"]>0 and "slow request" in (root/"server.log").read_text()
-        assert pct>=80,pct
+        if regression:
+            print("Bulk listing ms",json.dumps([round(v,3) for v in samples]))
+            print("Range ms",json.dumps([round(v,3) for v in viewer]))
+            print("Bulk end RSS MiB",round(rss(),2))
+            assert stats()["thumbnail_work"]["decoded"]==n+1
+        if regression or "plugins" in stats():
+            events=stats()["plugins"]["file_stats"]
+            print("Node events",events)
+            assert events["created"]==n+2 and events["missed"]==0 and not events["failed"]
+        if not regression:
+            assert pct>=80,pct
+        return pct
+
+def regression():
+    # Keep one resolved executable across all trials, each with a fresh database.
+    print("M8.4 release",binary.parent.name)
+    results=[]
+    for trial in range(1,4):
+        print("Trial",trial)
+        with tempfile.TemporaryDirectory(dir=base,prefix="m8-bulk-") as work:
+            results.append(bench(Path(work),regression=True))
+    print("Bulk CPU percentages",results)
+    assert min(results)>=80, results
+
+def rss_soak(root):
+    # Reuse the same process, data and worker pool. A small cache forces
+    # repeated decodes without altering SQLite or the host page cache.
+    print("RSS soak release",binary.parent.name)
+    jpg=bulk_fixture(root)
+    home=root/"data/files/1"
+    home.mkdir(parents=True)
+    count=250
+    for i in range(count):
+        (home/f"f{i}.jpg").write_bytes(jpg)
+    def fetch(i):
+        with request(f"thumb?path=f{i}.jpg") as r:
+            assert r.status==200 and r.read().startswith(b"\xff\xd8")
+    memory=[]
+    with serve(root,index_read_kib=131072,entries_per_second=10000,thumbnail_cache_mb=1):
+        wait(lambda:get("photos?limit=1")["total"]==count,120)
+        with ThreadPoolExecutor(cores*2) as pool:
+            for iteration in range(10):
+                before=stats()["thumbnail_work"]["decoded"]
+                list(pool.map(fetch,range(count)))
+                wait(lambda:stats()["thumb_queue"]==0)
+                time.sleep(.25)
+                m=stats()
+                decoded=m["thumbnail_work"]["decoded"]-before
+                memory.append(rss())
+                print("Pass",iteration+1,"requests",count,"decodes",decoded,
+                      "RSS MiB",round(memory[-1],3),"cache bytes",m["thumbnail_cache"]["stored_at_flush"])
+                assert decoded>=count//2 and m["thumbnail_cache"]["stored_at_flush"]<=1024**2
+    # Same 16 MiB spread guard as the M4 pressure scenario, after warm-up.
+    assert max(memory[2:])-min(memory[2:])<16, memory
 
 def pressure(root):
     with serve(root,io=4):
@@ -243,7 +313,7 @@ def bandwidth(root):
         assert duration>=4 and m["batch_limit"]<=256
         assert get("photos")["total"]==20
 
-def page(root):
+def page(root, cold=False):
     import struct
     directory=root/"data/files/1"
     directory.mkdir(parents=True)
@@ -251,26 +321,53 @@ def page(root):
     subprocess.run([base/"current/ffmpeg.sh","-v","error","-f","lavfi","-i",
         "testsrc2=size=4000x3000,noise=alls=45:allf=u:all_seed=19","-frames:v","1","-q:v","3",str(seed)],check=True)
     jpg=seed.read_bytes()
-    print("Fixture size:",len(jpg))
+    import hashlib
+    print("Fixture size:",len(jpg),"sha256",hashlib.sha256(jpg).hexdigest(),"release",binary.parent.name)
     paths=[f"page-{i:03}.jpg" for i in range(100)]
     for p in paths:(directory/p).write_bytes(jpg)
     with serve(root,index_read_kib=131072,entries_per_second=10000):
         wait(lambda:get("photos?limit=1")["total"]==100,90)
+        # Flush fixture writes before measuring either mode to avoid testing
+        # background writeback instead of the thumbnail pipeline.
+        for path in paths:
+            with (directory/path).open("rb") as f:
+                os.fsync(f.fileno())
+                if cold:
+                    os.posix_fadvise(f.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+                else:
+                    f.read()
         streaming="thumbnail_work" in stats()
-        def render(names):
+        busy=[]
+        def render(names,attempt=0):
             if not streaming:
-                with request("thumb?path="+names[0]) as r:
-                    assert r.headers["x-thumbnail-cache"]=="miss" and r.read()[:2]==b"\\xff\\xd8"
+                try:
+                    with request("thumb?path="+names[0]) as r:
+                        assert r.headers["x-thumbnail-cache"]=="miss" and r.read()[:2]==bytes.fromhex("ffd8")
+                except HTTPError as e:
+                    if e.code!=503 or attempt>=3:raise
+                    e.close()
+                    busy.append(names[0])
+                    time.sleep(1)
+                    return render(names,attempt+1)
                 return
             body=json.dumps([{"path":p} for p in names]).encode()
             with request("thumbs","POST",body) as r:
                 done=set()
+                retry=[]
                 for _ in names:
                     idx,code,length=struct.unpack(">BHI",r.read(7))
-                    assert code==200 and idx<len(names)
-                    assert r.read(length).startswith(b"\\xff\\xd8")
+                    assert idx<len(names)
                     done.add(idx)
+                    if code==503 and attempt<3:
+                        assert length==0
+                        retry.append(names[idx])
+                    else:
+                        assert code==200 and r.read(length).startswith(bytes.fromhex("ffd8"))
                 assert len(done)==len(names)
+            if retry:
+                busy.extend(retry)
+                time.sleep(.35*(attempt+1))
+                render(retry,attempt+1)
         t0=clock()
         c0=cpu()
         samples=[]
@@ -285,12 +382,32 @@ def page(root):
                 print(len(group),"frames complete at",round(clock()-t0,3),"s")
         elapsed=clock()-t0
         pct=100*(cpu()-c0)/elapsed/cores
-        print("Streaming",streaming,"seconds",round(elapsed,3),"CPU %",round(pct,2),
+        print("503 retries",len(busy),"Cold disk hint",cold,"Streaming",streaming,"seconds",round(elapsed,3),"CPU %",round(pct,2),
             "listing p95 ms",p95(samples),"RSS MiB",round(rss(),1),stats().get("thumbnail_work"))
         assert p95(samples)<500
         if streaming:assert stats()["thumbnail_work"]["decoded"]==100
+        if "preview" in stats():
+            wait(lambda:stats()["thumb_queue"]==0,15)
+            m=stats()
+            peak=int(Path(f"/proc/{proc.pid}/status").read_text().split("VmHWM:")[1].split()[0])/1024
+            with sqlite3.connect(f"file:{root}/data/meta.db?mode=ro",uri=True) as db:
+                cached,stored=db.execute("select count(thumb),coalesce(sum(length(thumb)),0) from media").fetchone()
+            assert 0<cached<=100
+            assert stored==m["thumbnail_cache"]["stored_at_flush"]<=m["thumbnail_cache"]["limit_bytes"]
+            print("Preview sample",json.dumps(dict(cold=cold,release=binary.parent.name,peak_mib=peak,
+                  frames_per_second=round(100/elapsed,2),cached=cached,sqlite_queue_peak=m["queue_high"],
+                  preview=m["preview"],cache=m["thumbnail_cache"]),sort_keys=True))
+            if cached==100:
+                start=clock()
+                with ThreadPoolExecutor(3) as pool:
+                    list(pool.map(render,[paths[i:i+4] for i in range(0,100,4)]))
+                print("SQLite hit pass seconds",round(clock()-start,3))
+                assert stats()["thumbnail_work"]["decoded"]==100
 
 if __name__=="__main__":
     for name in sys.argv[2:]:
+        if name=="regression":
+            regression()
+            continue
         with tempfile.TemporaryDirectory(dir=base,prefix="m4-test-") as work:
-            {"page":page,"window":window,"index":index,"bench":bench,"pressure":pressure,"bandwidth":bandwidth}[name](Path(work))
+            {"rss-soak":rss_soak,"page":page,"page-cold":lambda root:page(root,True),"window":window,"index":index,"bench":bench,"pressure":pressure,"bandwidth":bandwidth}[name](Path(work))

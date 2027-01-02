@@ -117,10 +117,50 @@ async fn batched_uploads_isolate_conflicts_and_undo_failed_commit() -> Result<()
         c.execute_batch("CREATE TABLE fault(uid INTEGER REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED);
             CREATE TRIGGER reject_batch AFTER INSERT ON files BEGIN INSERT INTO fault VALUES(-1); END;")?;
         assert!(fs::create_batch(c,&root,vec![make("c",b"C")?,make("d",b"D")?]).is_err());
+        assert_eq!(quota::usage(c,&root,owner)?["live"],11);
         assert!(!home.join("c").exists()&&!home.join("d").exists());
         assert_eq!(c.query_row("SELECT count(*) FROM files",[],|r|r.get::<_,usize>(0))?,2);
         assert_eq!(c.query_row("SELECT count(*) FROM audit_log",[],|r|r.get::<_,usize>(0))?,2);
         assert_eq!(std::fs::read_to_string(root.join("audit.jsonl"))?.lines().count(),2);
         integrity(c)
     }).await
+}
+
+#[tokio::test]
+async fn subscriptions_follow_commits_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path())?;
+    let mut a = store.subscribe();
+    let mut b = store.subscribe();
+    let root = store.root.clone();
+    store.enqueue(move|c|{
+        let owner=c.add_user("alice","unused")?;
+        std::fs::create_dir(root.join("files/1"))?;
+        let tx=c.transaction()?;
+        tx.execute("INSERT INTO audit_log(created,actor,event,path) VALUES(1,'test','files:node:created','rollback')",[])?;
+        tx.rollback()?;
+        let tmp=||tempfile::NamedTempFile::new_in(root.join("tmp"));
+        let uploads=vec![fs::Upload{owner,path:"x".into(),tmp:tmp()?},fs::Upload{owner,path:"x".into(),tmp:tmp()?}];
+        let results=fs::create_batch(c,&root,uploads)?;
+        assert!(results[0].is_ok() && results[1].is_err());
+        fs::mutate(c,&root,owner,"x",fs::Op::Put(tmp()?))?;
+        fs::mutate(c,&root,owner,"x",fs::Op::Move("y".into()))?;
+        fs::mutate(c,&root,owner,"y",fs::Op::Delete)
+    }).await?;
+    let mut last = 0;
+    for (event, path) in [
+        ("created", "x"),
+        ("updated", "x"),
+        ("moved", "y"),
+        ("deleted", "y"),
+    ] {
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), a.recv()).await??;
+        assert_eq!(received.id, b.try_recv()?.id);
+        assert!(received.id > last);
+        last = received.id;
+        assert_eq!(received.event, format!("files:node:{event}"));
+        assert_eq!(received.path, path);
+    }
+    assert!(a.is_empty() && b.is_empty());
+    Ok(())
 }

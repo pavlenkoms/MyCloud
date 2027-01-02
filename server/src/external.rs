@@ -90,11 +90,10 @@ async fn identity(app: &App, user: String, code: &str) -> Result<Option<auth::Id
     let Some((uid, secret)) = data else {
         return Ok(None);
     };
-    if secret
-        .as_ref()
-        .is_some_and(|s| !auth::valid_otp(&user, s, code))
-    {
-        return Ok(None);
+    if let Some(ref secret) = secret {
+        if !security::factor(app, uid, user.clone(), secret.clone(), code.into(), None).await? {
+            return Ok(None);
+        }
     }
     Ok(Some(auth::Identity {
         uid,
@@ -141,6 +140,7 @@ pub async fn directory(app: &App, authorization: String, code: String) -> Result
     ) {
         return Ok(denied());
     }
+    let _guard = app.password_gate.read().await;
     match identity(app, user.into(), &code).await? {
         Some(w) => auth::login(app, w),
         None => Ok(denied()),
@@ -255,6 +255,7 @@ pub async fn callback(app: &App, args: Args, cookies: String) -> Result<Response
     let Some(name) = cfg.subjects.get(&sub) else {
         return Ok(denied());
     };
+    let _guard = app.password_gate.read().await;
     let Some(user) = identity(app, name.clone(), "").await? else {
         return Ok(denied());
     };

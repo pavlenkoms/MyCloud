@@ -76,6 +76,10 @@ try {
   await click("Все файлы");
   await row("Тест").locator(".name").click();
   await row("hello.txt").locator("input").check();
+  await page
+    .locator('#bulk [data-plugin="size"]')
+    .getByText("5 Б", { exact: true })
+    .waitFor();
   await page.locator("#bulk").getByText("Удалить").click();
   await page.locator("#modal .primary").click();
   await row("hello.txt").waitFor({ state: "detached" });
@@ -83,11 +87,31 @@ try {
   await menu("hello.txt", "Восстановить");
   await row("hello.txt").waitFor({ state: "detached" });
   await click("Все файлы");
+  await menu("Тест", "Публичная ссылка");
+  const duration = page.getByLabel("Срок действия");
+  assert.equal(await duration.inputValue(), "86400");
+  await duration.selectOption({ label: "Бессрочно" });
+  const issued = page.waitForResponse(
+    (r) => r.url().includes("/api/share?") && r.request().method() === "POST",
+  );
+  await click("Создать");
+  await page.getByText("Ссылка на папку", { exact: true }).waitFor();
+  assert.equal((await (await issued).json()).expires, null);
+  const folderUrl = await page.inputValue("#fields input");
+  await page.locator("#modal").getByText("Закрыть").click();
+  const shared = await anon.newPage();
+  await shared.goto(folderUrl);
+  await shared.getByRole("heading", { name: "Тест" }).waitFor();
+  const download = shared.waitForEvent("download");
+  await shared.getByText("hello.txt", { exact: true }).click();
+  assert.equal((await download).suggestedFilename(), "hello.txt");
+  await shared.close();
   await menu("Тест", "Запрос файлов");
   await click("Создать");
   await page.getByText("Ссылка для загрузки", { exact: true }).waitFor();
   const requestUrl = await page.inputValue("#fields input");
   await page.locator("#modal").getByText("Закрыть").click();
+  assert.equal((await anon.request.get(folderUrl)).status(), 404);
   const guest = await anon.newPage();
   await guest.goto(requestUrl);
   await guest.setInputFiles("#file", {

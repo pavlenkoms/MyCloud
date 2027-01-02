@@ -1,0 +1,30 @@
+M8.2 Linux amd64 HDD, four cores, Rust 1.86 release fast-jpeg
+Deployed release 20270101T105406Z.POYaTvn0 matched candidate.4UGJDnGk via cmp.
+eb179c3cba96d9ff9eb14086a482068e546991f96c575ac98dcbbccbf92a1fa9  /mnt/storage/disk1/my_cloud_gen2/candidate.4UGJDnGk/cloud-server
+JPEG bytes 186357 cores 4
+PUT 1000 {'commits': 284, 'files': 1001, 'queued': 0} 19.0 s listings 584 p95 ms 11.0
+EXIF 6 rotated to 320x480, metadata stripped
+bulk sample 0.06 decodes 5 queue 5 cpu 13.575 rss 55.92 {'active': 4, 'buffers': 8, 'in_buffers': 8, 'max_buffers': 8, 'max_workers': 4, 'pressure': 'none', 'profile': 'hdd', 'read_ms': 0, 'reductions': 0, 'workers': 4}
+bulk sample 1.07 decodes 144 queue 24 cpu 70.285 rss 94.04 {'active': 4, 'buffers': 8, 'in_buffers': 8, 'max_buffers': 8, 'max_workers': 4, 'pressure': 'none', 'profile': 'hdd', 'read_ms': 0, 'reductions': 0, 'workers': 4}
+bulk sample 2.09 decodes 287 queue 9 cpu 90.285 rss 96.83 {'active': 4, 'buffers': 8, 'in_buffers': 8, 'max_buffers': 8, 'max_workers': 4, 'pressure': 'none', 'profile': 'hdd', 'read_ms': 1, 'reductions': 0, 'workers': 4}
+bulk sample 3.13 decodes 434 queue 13 cpu 89.0025 rss 98.8 {'active': 4, 'buffers': 8, 'in_buffers': 7, 'max_buffers': 8, 'max_workers': 4, 'pressure': 'none', 'profile': 'hdd', 'read_ms': 1, 'reductions': 0, 'workers': 4}
+bulk sample 4.18 decodes 578 queue 15 cpu 87.925 rss 99.19 {'active': 4, 'buffers': 8, 'in_buffers': 8, 'max_buffers': 8, 'max_workers': 4, 'pressure': 'none', 'profile': 'hdd', 'read_ms': 0, 'reductions': 0, 'workers': 4}
+bulk sample 5.19 decodes 718 queue 4 cpu 88.3075 rss 99.43 {'active': 4, 'buffers': 8, 'in_buffers': 7, 'max_buffers': 8, 'max_workers': 4, 'pressure': 'none', 'profile': 'hdd', 'read_ms': 0, 'reductions': 0, 'workers': 4}
+bulk sample 6.23 decodes 861 queue 10 cpu 87.415 rss 99.44 {'active': 4, 'buffers': 8, 'in_buffers': 7, 'max_buffers': 8, 'max_workers': 4, 'pressure': 'none', 'profile': 'hdd', 'read_ms': 1, 'reductions': 0, 'workers': 4}
+Thumbnails cached 981
+Bulk counters candidate.4UGJDnGk {'batch_limit': 24, 'evicted': 0, 'limit_bytes': 536870912, 'peak_pending_bytes': 828192, 'peak_queue': 48, 'pending_bytes': 0, 'skipped': 20, 'stored_at_flush': 16926174} {'created': 1002, 'deleted': 0, 'failed': False, 'missed': 0, 'moved': 0, 'processed': 1002, 'restored': 0, 'updated': 0}
+Cold JPEG 1000 seconds 7.44 CPU % 85.9 peak MiB 99.5 UI samples 186 list p95 ms 9.89 viewer p95 ms 10.23
+Node events {'created': 1002, 'deleted': 0, 'failed': False, 'missed': 0, 'moved': 0, 'processed': 1002, 'restored': 0, 'updated': 0}
+
+Fixture size: 5971733 sha256 2fd7f5eac676e4999cb6faaccca621be8d12b49fd59db9ddda9de41428f76306 release 20270101T105406Z.POYaTvn0
+12 frames complete at 0.777 s
+88 frames complete at 6.214 s
+503 retries 0 Cold disk hint True Streaming True seconds 6.214 CPU % 50.01 listing p95 ms 6.8 RSS MiB 196.1 {'decoded': 100, 'free_buffers': 6, 'prefetch_ms': 22520, 'render_ms': 12114}
+Preview sample {"cache": {"batch_limit": 24, "evicted": 0, "limit_bytes": 536870912, "peak_pending_bytes": 180576, "peak_queue": 8, "pending_bytes": 0, "skipped": 0, "stored_at_flush": 2257200}, "cached": 100, "cold": true, "frames_per_second": 16.09, "peak_mib": 196.05859375, "preview": {"active": 0, "buffers": 6, "in_buffers": 0, "max_buffers": 8, "max_workers": 4, "pressure": "none", "profile": "hdd", "read_ms": 147, "reductions": 1, "workers": 4}, "release": "20270101T105406Z.POYaTvn0", "sqlite_queue_peak": 0}
+SQLite hit pass seconds 0.079
+Fixture size: 5971733 sha256 2fd7f5eac676e4999cb6faaccca621be8d12b49fd59db9ddda9de41428f76306 release 20270101T105406Z.POYaTvn0
+12 frames complete at 0.413 s
+88 frames complete at 3.266 s
+503 retries 0 Cold disk hint False Streaming True seconds 3.267 CPU % 91.46 listing p95 ms 9.56 RSS MiB 207.8 {'decoded': 100, 'free_buffers': 8, 'prefetch_ms': 788, 'render_ms': 12384}
+Preview sample {"cache": {"batch_limit": 24, "evicted": 0, "limit_bytes": 536870912, "peak_pending_bytes": 90288, "peak_queue": 4, "pending_bytes": 0, "skipped": 0, "stored_at_flush": 2257200}, "cached": 100, "cold": false, "frames_per_second": 30.61, "peak_mib": 207.8203125, "preview": {"active": 0, "buffers": 8, "in_buffers": 0, "max_buffers": 8, "max_workers": 4, "pressure": "none", "profile": "hdd", "read_ms": 6, "reductions": 0, "workers": 4}, "release": "20270101T105406Z.POYaTvn0", "sqlite_queue_peak": 0}
+SQLite hit pass seconds 0.071

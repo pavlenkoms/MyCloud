@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the development machine. Never print the bootstrap password.
 set -euo pipefail
-url=http://192.168.1.99:8788
+url=https://mycloud.home.arpa:8788
 ssh -o BatchMode=yes mini-server 'bash -se' <<'REMOTE'
 set -eu
 base=/mnt/storage/disk1/my_cloud_gen2
@@ -15,6 +15,20 @@ test "$(readlink /proc/$pid/exe)" = "$(readlink -f current/cloud-server)"
 test -f data/meta.db
 systemctl --user is-active mycloud-gen2-archive.service
 bash current/check-mount.sh
+cmp current/health.py "$HOME/.local/lib/mycloud-gen2/health.py"
+cmp current/backup.py "$HOME/.local/lib/mycloud-gen2/backup.py"
+cmp current/recovery.py "$HOME/.local/lib/mycloud-gen2/recovery.py"
+for suffix in service timer; do
+  cmp "current/mycloud-gen2-recovery.$suffix" "$HOME/.config/systemd/user/mycloud-gen2-recovery.$suffix"
+  cmp "current/mycloud-gen2-backup.$suffix" "$HOME/.config/systemd/user/mycloud-gen2-backup.$suffix"
+done
+python3 "$HOME/.local/lib/mycloud-gen2/backup.py" status
+systemctl --user is-enabled mycloud-gen2-health.timer
+systemctl --user is-active mycloud-gen2-health.timer
+systemctl --user start mycloud-gen2-health.service
+python3 current/health.py
+python3 src/deploy/check-tls.py --ca tls-m10/MyCloud-Gen2-LAN-CA.crt
+current/cloud-server check-archive data
 findmnt -rn -M "$PWD/data/files/1/archive" -o TARGET,FSTYPE,OPTIONS
 file current/cloud-server
 ss -H -ltn 'sport = :8788'
@@ -23,12 +37,15 @@ if [[ -f data/initial-password ]]; then
  python3 - <<'PY'
 from base64 import b64encode
 from pathlib import Path
-from urllib.request import build_opener, ProxyHandler, Request
+from urllib.request import build_opener, ProxyHandler, Request, HTTPSHandler
+import ssl
 import json
 secret = Path('data/initial-password').read_bytes().strip()
 headers = dict(Authorization='Basic '+b64encode(b'admin:'+secret).decode())
-client = build_opener(ProxyHandler({}))
-base = 'http://192.168.1.99:8788'
+context = ssl.create_default_context(cafile="tls-m10/MyCloud-Gen2-LAN-CA.crt")
+context.hostname_checks_common_name = False
+client = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+base = 'https://mycloud.home.arpa:8788'
 with client.open(Request(base+'/api/files', headers=headers),timeout=10) as r:
     assert isinstance(json.load(r)['items'],list)
 with client.open(Request(base+'/remote.php/dav/files/admin/', headers={**headers, 'Depth':'0'}, method='PROPFIND'),timeout=10) as r:

@@ -1,0 +1,13 @@
+[Unit]
+Description=MyCloud Gen2 local health alerts
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/mycloud-gen2/health.py --monitor
+UMask=0077
+TimeoutStartSec=45
+Nice=10
+MemoryMax=128M
+TasksMax=12
+NoNewPrivileges=true
+LimitCORE=0

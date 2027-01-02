@@ -12,6 +12,9 @@ WorkingDirectory=/mnt/storage/disk1/my_cloud_gen2
 ExecStart=/mnt/storage/disk1/my_cloud_gen2/current/cloud-server
 Environment=CLOUD_DATA=/mnt/storage/disk1/my_cloud_gen2/data
 Environment=CLOUD_LISTEN=192.168.1.99:8788
+Environment=CLOUD_TLS_CERT=/mnt/storage/disk1/my_cloud_gen2/tls-m10/mycloud.home.arpa.crt
+Environment=CLOUD_TLS_KEY=/mnt/storage/disk1/my_cloud_gen2/tls-m10/server.key
+Environment=CLOUD_BACKUP_HELPER=%h/.local/lib/mycloud-gen2/backup.py
 Environment=CLOUD_CPU=4
 Environment=CLOUD_VIDEO_WORKERS=2
 Environment=CLOUD_FFMPEG=/mnt/storage/disk1/my_cloud_gen2/current/ffmpeg.sh

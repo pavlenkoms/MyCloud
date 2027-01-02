@@ -1,0 +1,11 @@
+[Unit]
+Description=Check MyCloud Gen2 health every five minutes
+
+[Timer]
+OnActiveSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Unit=mycloud-gen2-health.service
+
+[Install]
+WantedBy=timers.target

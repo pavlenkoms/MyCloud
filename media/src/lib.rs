@@ -1,3 +1,5 @@
+pub mod camera;
+pub mod heif;
 use anyhow::Result;
 use std::io::{BufReader, Read, Seek};
 pub fn thumbnail(input: impl Read + Seek, edge: u32) -> Result<Vec<u8>> {
@@ -34,6 +36,10 @@ fn encode(image: image::DynamicImage, edge: u32) -> Result<Vec<u8>> {
 
 #[derive(Default, Debug)]
 pub struct Metadata {
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub captured_at: Option<String>,
+    pub offset: Option<String>,
     pub date: Option<String>,
     pub coordinates: Option<(f64, f64)>,
     pub place: Option<String>,
@@ -79,20 +85,93 @@ fn nearest(lat: f64, lon: f64) -> Option<String> {
     }
     result
 }
+fn camera_clock(text: &str) -> Option<String> {
+    if text.len() != 19 {
+        return None;
+    }
+    let dt = exif::DateTime::from_ascii(text.as_bytes()).ok()?;
+    let year = dt.year;
+    let days = match dt.month {
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if year == 0
+        || !(1..=days).contains(&dt.day)
+        || dt.hour > 23
+        || dt.minute > 59
+        || dt.second > 59
+    {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        dt.month, dt.day, dt.hour, dt.minute, dt.second
+    ))
+}
+
+fn camera_offset(text: &str) -> Option<String> {
+    let [b'+' | b'-', h1, h2, b':', m1, m2] = *text.as_bytes() else {
+        return None;
+    };
+    if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hours = (h1 - b'0') * 10 + (h2 - b'0');
+    let minutes = (m1 - b'0') * 10 + (m2 - b'0');
+    (minutes < 60 && (hours < 14 || (hours == 14 && minutes == 0)) && text != "-00:00")
+        .then(|| text.to_owned())
+}
+
+fn equipment(make: Option<&str>, model: Option<&str>) -> Option<String> {
+    fn clean(value: &str) -> Option<String> {
+        if value.len() > 512
+            || value.chars().any(|c| {
+                (c.is_control() && !c.is_whitespace())
+                    || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            })
+        {
+            return None;
+        }
+        let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty()).then_some(text)
+    }
+    match (make.and_then(clean), model.and_then(clean)) {
+        (Some(make), Some(model)) => {
+            let repeated = model
+                .get(..make.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(&make))
+                && (make.len() == model.len() || model.as_bytes()[make.len()] == b' ');
+            Some(if repeated {
+                model
+            } else {
+                format!("{make} {model}")
+            })
+        }
+        (make, model) => make.or(model),
+    }
+}
+
 pub fn metadata(input: impl Read + Seek) -> Metadata {
     use exif::{In, Tag, Value};
     let Ok(exif) = exif::Reader::new().read_from_container(&mut BufReader::new(input)) else {
         return Metadata::default();
     };
     let ascii = |tag| match &exif.get_field(tag, In::PRIMARY)?.value {
-        Value::Ascii(v) => std::str::from_utf8(v.first()?).ok(),
+        Value::Ascii(v) if v.len() == 1 => std::str::from_utf8(v.first()?).ok().map(str::trim),
         _ => None,
     };
     let coord = |tag, reference, positive, negative, max: f64| -> Option<f64> {
         let Value::Rational(r) = &exif.get_field(tag, In::PRIMARY)?.value else {
             return None;
         };
-        if r.len() != 3 {
+        if r.len() != 3
+            || r.iter().any(|v| v.denom == 0)
+            || r[1].to_f64() >= 60.
+            || r[2].to_f64() >= 60.
+        {
             return None;
         }
         let degrees = r[0].to_f64() + r[1].to_f64() / 60. + r[2].to_f64() / 3600.;
@@ -100,9 +179,9 @@ pub fn metadata(input: impl Read + Seek) -> Metadata {
             return None;
         }
         let side = ascii(reference)?;
-        if side == positive {
+        if side.eq_ignore_ascii_case(positive) {
             Some(degrees)
-        } else if side == negative {
+        } else if side.eq_ignore_ascii_case(negative) {
             Some(-degrees)
         } else {
             None
@@ -115,18 +194,38 @@ pub fn metadata(input: impl Read + Seek) -> Metadata {
         "W",
         180.,
     ));
-    let date = ascii(Tag::DateTimeOriginal)
-        .or_else(|| ascii(Tag::DateTime))
-        .and_then(|v| {
-            let dt = exif::DateTime::from_ascii(v.as_bytes()).ok()?;
-            Some(format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day))
-        });
+    // Never infer an offset from GPS, host settings or an edit timestamp.
+    let captured_at = ascii(Tag::DateTimeOriginal).and_then(camera_clock);
+    let offset = captured_at
+        .as_ref()
+        .and_then(|_| ascii(Tag::OffsetTimeOriginal))
+        .and_then(camera_offset);
+    // Keep the gallery's separate edit-date fallback out of the viewer.
+    let date = captured_at
+        .clone()
+        .or_else(|| ascii(Tag::DateTime).and_then(camera_clock))
+        .map(|s| s[..10].to_owned());
     Metadata {
+        camera: equipment(ascii(Tag::Make), ascii(Tag::Model)),
+        lens: equipment(ascii(Tag::LensMake), ascii(Tag::LensModel)),
+        captured_at,
+        offset,
         date,
         coordinates,
         place: coordinates.and_then(|(y, x)| nearest(y, x)),
     }
 }
+
+pub fn details(file: impl Read) -> std::io::Result<Metadata> {
+    let mut prefix = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut prefix)?;
+    Ok(metadata(std::io::Cursor::new(prefix)))
+}
+
+pub fn captured_at(file: impl Read) -> std::io::Result<Option<String>> {
+    Ok(details(file)?.captured_at)
+}
+
 pub fn inspect(file: std::fs::File) -> Metadata {
     // Parse a bounded prefix. Do not read an entire video or raw photograph for metadata.
     let mut data = Vec::new();
@@ -154,6 +253,46 @@ mod tests {
             assert_eq!((small.width(), small.height()), (12, 6));
         }
         Ok(())
+    }
+    #[test]
+    fn original_clock_and_offset() {
+        assert_eq!(
+            camera_clock("2024:02:29 00:01:02").as_deref(),
+            Some("2024-02-29T00:01:02")
+        );
+        for bad in [
+            "1900:02:29 12:00:00",
+            "2024:02:30 23:59:59",
+            "2025:04:17 24:00:00",
+            "2025:01:01 00:00:00Z",
+        ] {
+            assert!(camera_clock(bad).is_none());
+        }
+        for good in ["+00:00", "-03:30", "+05:45", "+14:00"] {
+            assert_eq!(camera_offset(good).as_deref(), Some(good));
+        }
+        for bad in [
+            "-00:00", "+14:01", "+01:60", "Z", "+1:00", "  :  ", "+0x:00",
+        ] {
+            assert!(camera_offset(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn equipment_labels() {
+        assert_eq!(
+            equipment(Some(" ACME "), Some("Acme   35")).as_deref(),
+            Some("Acme 35")
+        );
+        assert_eq!(
+            equipment(Some("X"), Some("X100")).as_deref(),
+            Some("X X100")
+        );
+        assert_eq!(
+            equipment(None, Some("  50mm\tF2 ")).as_deref(),
+            Some("50mm F2")
+        );
+        assert!(equipment(Some("   "), Some("bad\u{202e}")).is_none());
     }
     #[test]
     fn gps_date() -> Result<()> {

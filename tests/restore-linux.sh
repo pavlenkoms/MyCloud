@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory() as work:
     subprocess.run([binary,'backup','snapshot'],check=True,env=env)
     pathlib.Path('verify.sh').write_text(r"""set -eu
 export CLOUD_DATA=/restore/snapshot
+cloud-server verify-backup "$CLOUD_DATA"
 cloud-server &
 pid=$!
 trap 'kill -INT "$pid"; wait "$pid"' EXIT

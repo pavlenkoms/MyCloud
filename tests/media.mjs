@@ -18,6 +18,9 @@ try {
   await page.click("#layout");
   assert.ok((await thumb.boundingBox()).width > 100);
   await page.click("#layout");
+  await thumb.click();
+  await page.getByText("Снято 17.04.2025 в 12:45", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
   await page.click('.name[title="pages"]');
   await page.getByText("1–100 из 905", { exact: true }).waitFor();
   await page.setViewportSize({ width: 1150, height: 430 });
@@ -70,7 +73,9 @@ try {
   await page.waitForFunction(
     () => document.querySelector("article img")?.naturalWidth,
   );
+  await page.getByText("Снято 17.04.2025 в 12:45", { exact: true }).waitFor();
   await page.keyboard.press("ArrowRight");
+  assert.equal(await page.locator("#viewer .capture").count(), 0);
   await page.waitForFunction(
     () => document.querySelector("article video")?.readyState >= 2,
   );

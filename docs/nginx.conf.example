@@ -26,6 +26,10 @@ server {
         add_header Content-Security-Policy "sandbox; default-src 'none'" always;
         add_header X-Content-Type-Options nosniff always;
     }
+    location /request/ {
+        access_log off;
+        proxy_pass http://127.0.0.1:8080;
+    }
     location /s/ {
         access_log off;
         proxy_pass http://127.0.0.1:8080;

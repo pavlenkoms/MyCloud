@@ -25,26 +25,42 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, sync::Semaphore};
 use uuid::Uuid;
+mod admin;
 mod auth;
+mod backup_settings;
+mod camera;
+mod changes;
 mod dav;
+mod duplicates;
 mod external;
 mod metrics;
 mod photos;
+mod plugins;
+mod preview;
+mod resume;
+mod security;
 mod sharing;
 mod thumb_cache;
+mod tls;
 mod uploads;
+mod video;
 #[derive(Clone)]
 struct App {
+    https: bool,
     uploads: uploads::Uploads,
     thumbs: thumb_cache::Cache,
-    prefetch: Arc<Semaphore>,
+    preview: Arc<preview::Control>,
     metrics: Arc<metrics::Metrics>,
+    plugins: Arc<plugins::Registry>,
     index: cloud_indexer::Monitor,
-    video: Arc<Semaphore>,
+    duplicates: Arc<duplicates::Scans>,
+    camera: Arc<camera::Camera>,
+    video: Arc<video::Playback>,
     handlers: Arc<cloud_media::Registry>,
     providers: Arc<external::Providers>,
     store: Store,
     cfg: Config,
+    password_gate: Arc<tokio::sync::RwLock<()>>,
     sessions: Arc<Mutex<HashMap<String, auth::Session>>>,
     cpu: Arc<Semaphore>,
     io: Arc<Semaphore>,
@@ -71,8 +87,43 @@ fn initial(root: &std::path::Path) -> Result<String> {
         .hash_password(pass.as_bytes(), &salt)?
         .to_string())
 }
+fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("camera-preview")) {
+        return camera::worker();
+    }
+    run()
+}
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("retention-preview") {
+        let args = std::env::args().collect::<Vec<_>>();
+        ensure!(
+            args.len() == 4,
+            "usage: cloud-server retention-preview DIR KEEP"
+        );
+        println!(
+            "{}",
+            cloud_storage::incremental::preview(std::path::Path::new(&args[2]), args[3].parse()?)?
+        );
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("check-consistency") {
+        let args = std::env::args_os()
+            .skip(2)
+            .map(std::path::PathBuf::from)
+            .collect::<Vec<_>>();
+        ensure!(
+            (1..=2).contains(&args.len()),
+            "usage: cloud-server check-consistency DATA [PRIOR.json]"
+        );
+        let report = cloud_storage::consistency::check(&args[0], args.get(1).map(|p| p.as_path()))
+            .map_err(|error| error.context("audit incomplete: preserve originals, database and WAL. Verify a separate backup before recovery"))?;
+        println!("{}", serde_json::to_string(&report)?);
+        if report.findings != 0 {
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     let cfg = Config::load()?;
     #[cfg(feature = "profile-tokio")]
     console_subscriber::ConsoleLayer::builder()
@@ -96,13 +147,39 @@ async fn main() -> Result<()> {
         }
     }
     if let Some(target) = std::env::args().nth(1) {
-        ensure!(target == "backup", "usage: cloud-server backup DEST");
+        ensure!(
+            std::env::args().len() == 3 || (target=="backup-incremental" && std::env::args().len()==4) || (target == "restore-archive" && std::env::args().len()>3),
+            "usage: cloud-server backup DEST | backup-incremental DEST [BASE] | verify-backup SNAPSHOT | check-archive DATA | review-archive WORK | restore-archive WORK [SHARE_ID ...]"
+        );
         let dest = std::env::args()
             .nth(2)
             .ok_or_else(|| anyhow::anyhow!("missing DEST"))?;
-        fs::snapshot(&cfg.data, &std::env::current_dir()?.join(dest))?;
+        let path = std::env::current_dir()?.join(dest);
+        match target.as_str() {
+            "backup-incremental" => {
+                let cwd = std::env::current_dir()?;
+                let base = std::env::args_os().nth(3).map(|p| cwd.join(p));
+                fs::incremental_snapshot(&cfg.data, &path, base.as_deref())?;
+            }
+            "backup" => fs::snapshot(&cfg.data, &path)?,
+            "check-archive" => cloud_storage::archive_recovery::check_mount(&path)?,
+            "review-archive" => cloud_storage::archive_recovery::recover(&path, None)?,
+            "restore-archive" => {
+                let ids = std::env::args()
+                    .skip(3)
+                    .map(|id| id.parse::<i64>())
+                    .collect::<Result<Vec<_>, _>>()?;
+                cloud_storage::archive_recovery::recover(&path, Some(&ids))?;
+            }
+            "verify-backup" => {
+                cloud_storage::backup::verify(&path)?;
+                println!("Snapshot checksum, SQLite integrity and foreign keys OK");
+            }
+            _ => anyhow::bail!("unknown command"),
+        }
         return Ok(());
     }
+    let tls = tls::configured()?;
     let store = Store::open(&cfg.data)?;
     let root = store.root.clone();
     store
@@ -117,20 +194,39 @@ async fn main() -> Result<()> {
             Ok(())
         })
         .await?;
+    resume::start(&store).await?;
+    let preview = preview::Control::new(&cfg);
+    let thumbs = thumb_cache::Cache::start(
+        store.clone(),
+        preview.batch(),
+        cfg.thumbnail_cache_mb as u64 * 1024 * 1024,
+    )
+    .await?;
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     tracing::info!(address=%listener.local_addr()?,"MyCloud");
-    let index = cloud_indexer::start(store.clone(), cfg.clone());
+    let budget = cloud_indexer::start_with_budget(store.clone(), cfg.clone());
+    let camera = Arc::new(camera::Camera::default());
+    let probe = camera.clone();
+    tokio::spawn(async move {
+        probe.probe().await;
+    });
+    let video = video::Playback::start(cfg.video_workers);
     let app = App {
+        https: tls.is_some(),
+        camera,
+        plugins: Arc::new(plugins::Registry::start(&store)?),
         uploads: uploads::Uploads::start(store.clone()),
-        thumbs: thumb_cache::Cache::start(store.clone()),
-        prefetch: Arc::new(Semaphore::new((cfg.cpu * 3).min(12))),
-        index,
+        thumbs,
+        preview,
+        index: budget.report.clone(),
+        duplicates: duplicates::Scans::new(budget),
         metrics: Default::default(),
-        video: Arc::new(Semaphore::new(cfg.video_workers)),
+        video,
         handlers: Arc::new(cloud_media::Registry::default()),
         providers: Arc::new(external::providers()?),
         store,
         cfg: cfg.clone(),
+        password_gate: Default::default(),
         sessions: Default::default(),
         io: Arc::new(Semaphore::new(cfg.io)),
         cpu: Arc::new(Semaphore::new(cfg.cpu)),
@@ -142,11 +238,35 @@ async fn main() -> Result<()> {
             get(|| async { Html(include_str!("../../web/index.html")) }),
         )
         .route(
+            "/camera-upload.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript")],
+                    include_str!("../../web/camera-upload.js"),
+                )
+            }),
+        )
+        .route(
             "/app.js",
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/javascript")],
                     include_str!("../../web/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/plugins/selection-size.js",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/javascript"),
+                        (
+                            header::CONTENT_SECURITY_POLICY,
+                            "default-src 'none'; connect-src 'none'",
+                        ),
+                    ],
+                    include_str!("../../web/selection-size.js"),
                 )
             }),
         )
@@ -175,17 +295,30 @@ async fn main() -> Result<()> {
             auth::throttle,
         ))
         .with_state(app);
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM");
-        tokio::select! { _=term.recv()=>{},_=tokio::signal::ctrl_c()=>{} }
-    })
-    .await?;
+    if let Some(tls) = tls {
+        use axum::serve::ListenerExt;
+        let listener = tls::Https::new(listener, tls).tap_io(|_| {});
+        let router = router.layer(axum::middleware::from_fn(tls::secure_cookies));
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    } else {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    }
     Ok(())
+}
+async fn shutdown() {
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    tokio::select! { _=term.recv()=>{},_=tokio::signal::ctrl_c()=>{} }
 }
 #[derive(Default, Deserialize, Debug)]
 #[serde(default)]
@@ -208,6 +341,7 @@ struct Args {
     min: u64,
     max: Option<u64>,
     since: i64,
+    cursor: String,
     id: i64,
     zip: bool,
     download: bool,
@@ -240,10 +374,18 @@ async fn handle(State(app): State<App>, Query(a): Query<Args>, req: Request) -> 
             tracing::warn!(%e,"request failed");
             match e.to_string().as_str() {
                 "forbidden" => error(403, "Доступ запрещён"),
+                "quota exceeded" => error(
+                    507,
+                    "Превышена квота владельца. Освободите место или увеличьте лимит",
+                ),
                 "too large" => error(413, "Превышен размер файла"),
                 "invalid type" => error(415, "Недопустимый формат"),
                 "queue full" => busy(),
                 "read-only archive" => error(403, "Архив доступен только для чтения"),
+                "staging full" => error(507, "Недостаточно места для загрузки"),
+                "revision conflict" => error(412, "Файл изменился. Обновите список"),
+                "upload conflict" => error(409, "Проверьте смещение и состояние файла"),
+                "digest mismatch" => error(422, "Контрольная сумма не совпадает"),
                 "exists" => error(409, "Имя занято"),
                 "Query returned no rows" => error(404, "Не найдено"),
                 _ => match e.downcast_ref::<std::io::Error>().map(|v| v.kind()) {
@@ -297,6 +439,7 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
         return Ok(error(403, "CSRF"));
     }
     match (method.as_str(), route.as_str()) {
+        ("POST", "/api/reset") => return security::reset(app, req).await,
         ("GET", "/api/providers") => return Ok(external::options(app)),
         ("GET", "/api/oauth/start") => return external::start(app),
         ("GET", "/api/oauth/callback") => {
@@ -317,6 +460,11 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
         .find_map(|v| v.trim().strip_prefix("session="))
         .unwrap_or("");
     let login = route == "/api/login" && method == "POST";
+    let _login_guard = if login {
+        Some(app.password_gate.read().await)
+    } else {
+        None
+    };
     let sess = if login || req.headers().contains_key(header::AUTHORIZATION) {
         None
     } else {
@@ -328,6 +476,9 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
             "GET" | "HEAD" | "PROPFIND" | "OPTIONS" | "REPORT"
         ) && hdr(&req, "x-csrf-token") != session.csrf
         {
+            if admin::protected(&route) {
+                admin::record(app, session.who.name.clone(), &route, &method, "denied").await?;
+            }
             return Ok(error(403, "CSRF"));
         }
         session.who.clone()
@@ -337,6 +488,11 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
             hdr(&req, "authorization").into(),
             hdr(&req, "x-totp").into(),
             dav,
+            if login && app.https {
+                security::cookie(&req)
+            } else {
+                None
+            },
         )
         .await?
         else {
@@ -349,29 +505,55 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
         };
         user
     };
+    // A cookie can change in another tab between a create conflict and a content read.
+    if req.headers().contains_key("x-camera-uid")
+        && !sess.as_ref().is_some_and(|s| {
+            hdr(&req, "x-camera-uid") == s.who.uid.to_string()
+                && hdr(&req, "x-csrf-token") == s.csrf
+        })
+    {
+        return Ok(error(403, "Войдите заново"));
+    }
     if login {
         return auth::login(app, who);
     }
-    if matches!(
-        route.as_str(),
-        "/api/session" | "/api/tokens" | "/api/users" | "/api/groups" | "/api/logout"
-    ) || route.starts_with("/api/totp")
-    {
+    if route == "/api/quota" && method == "GET" && a.id == 0 {
+        return admin::usage(app, who.uid).await;
+    }
+    if admin::protected(&route) {
+        if let Some(session) = sess {
+            return admin::handle(app, session, req, &a).await;
+        }
+        // Monitoring clients use freshly authenticated HTTP Basic credentials.
+        if route == "/api/metrics" && method == "GET" && who.admin {
+            return Ok(Json(app.metrics.snapshot(app)).into_response());
+        }
+        admin::record(app, who.name, &route, &method, "denied").await?;
+        return Ok(error(403, "Недостаточно прав"));
+    }
+    if matches!(route.as_str(), "/api/recovery" | "/api/devices") {
         let Some(session) = sess else {
             return Ok(error(403, "Требуется сессия"));
         };
+        return security::manage(app, token.to_owned(), session, req, a.id).await;
+    }
+    if matches!(
+        route.as_str(),
+        "/api/password" | "/api/session" | "/api/tokens" | "/api/logout"
+    ) || route.starts_with("/api/totp")
+    {
+        let Some(mut session) = sess else {
+            return Ok(error(403, "Требуется сессия"));
+        };
+        if route == "/api/session" {
+            session.who.admin = admin::current(app, &session.who).await?;
+        }
         return auth::account(app, token.to_owned(), session, req, a.id).await;
     }
     let uid = who.uid;
     let dav_root = format!("/remote.php/dav/files/{}/", who.name);
     if dav && !route.starts_with(&dav_root) {
         return Ok(error(403, "Недостаточно прав"));
-    }
-    if route == "/api/metrics" && !who.admin {
-        return Ok(error(403, "Недостаточно прав"));
-    }
-    if route == "/api/metrics" {
-        return Ok(Json(app.metrics.snapshot(app)).into_response());
     }
     if method == "POST" && route == "/api/thumbs" {
         return photos::batch(app, uid, req).await;
@@ -383,17 +565,45 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
         a.path = dav::path(&route, &dav_root)?
     }
     a.path = clean(&a.path)?;
+    if route == "/api/uploads" || route == "/api/uploads/complete" {
+        return resume::handle(app, uid, token.to_owned(), sess.is_some(), req, a).await;
+    }
+    if method == "GET" && route == "/api/changes" {
+        return changes::page(app, uid, a).await;
+    }
+    if route == "/api/duplicates" {
+        return duplicates::handle(app, uid, &method, a.offset).await;
+    }
+    if method == "GET" && matches!(route.as_str(), "/api/capture" | "/api/metadata") {
+        return photos::metadata(app, uid, a, route == "/api/metadata").await;
+    }
     if method == "GET" && route == "/api/photos" {
         return photos::list(app, uid, a).await;
     }
     if method == "GET" && matches!(route.as_str(), "/api/thumb" | "/api/transcode") {
-        return photos::render(app, uid, a, route == "/api/thumb", permit).await;
+        return photos::render(
+            app,
+            uid,
+            a,
+            (route == "/api/transcode").then_some(req),
+            permit,
+        )
+        .await;
     }
     if route == "/api/grants" || route == "/api/received" && method == "GET" {
         return sharing::grants(app, &who, a, req).await;
     }
     if a.grant != 0 {
         return sharing::scoped(app, uid, a, req, permit).await;
+    }
+    if route == "/api/sync/file" {
+        return changes::sync_file(app, uid, a.path, req).await;
+    }
+    if route == "/api/shares" {
+        return sharing::manage(app, &who, a, &method).await;
+    }
+    if route == "/api/share" && matches!(method.as_str(), "GET" | "POST" | "DELETE") {
+        return sharing::links(app, &who, a.path, req).await;
     }
     let base = app.store.root.join("files").join(uid.to_string());
     let readonly = fs::external(&app.store.root, uid, &a.path);
@@ -411,7 +621,16 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
         return dav::props(s, &a, &method, hdr(&req, "depth"), uid, &dav_root).await;
     }
     if method == "GET" && route == "/api/files" {
-        let mut page = s.read(move |db| listing(db, &a, uid)).await?;
+        let mut page = s
+            .read(move |db| {
+                let tx = db.unchecked_transaction()?;
+                let mut page = listing(&tx, &a, uid)?;
+                if a.view != "trash" {
+                    sharing::indicators(&tx, uid, page["items"].as_array_mut().unwrap())?;
+                }
+                Ok(page)
+            })
+            .await?;
         page["readonly"] = json!(readonly);
         if let Some(items) = page["items"].as_array_mut() {
             for item in items {
@@ -518,9 +737,6 @@ async fn serve(app: &App, mut a: Args, req: Request) -> Result<Response> {
         );
         return Ok(hold(r, permit));
     }
-    if route == "/api/share" && matches!(method.as_str(), "POST" | "DELETE") {
-        return sharing::links(app, &who, a.path, req).await;
-    }
     let existed = p.exists();
     let op = match (method.as_str(), if dav { "dav" } else { &route }) {
         ("POST", "/api/files") if hdr(&req, "content-type").starts_with("multipart/") => {
@@ -624,6 +840,13 @@ fn listing(db: &cloud_storage::Connection, a: &Args, uid: i64) -> Result<Value> 
  ""=>"f.parent=?1 AND f.path NOT LIKE '/%'",
  _=>anyhow::bail!("unknown view")
  };
+    // A grant exposes only the names in this directory. Filter before counting.
+    let searchable = if a.grant == 0 {
+        "coalesce(t.original,f.path)"
+    } else {
+        ensure!(a.tag.is_empty(), "forbidden");
+        "substr(f.path,length(?1)+2)"
+    };
     let order = match a.sort.as_str() {
         "size" => "size",
         "date" => "mtime",
@@ -631,22 +854,75 @@ fn listing(db: &cloud_storage::Connection, a: &Args, uid: i64) -> Result<Value> 
     };
     let direction = if a.desc { "DESC" } else { "ASC" };
     let limit = if a.limit == 0 { 100 } else { a.limit.min(500) };
-    let sql=format!("SELECT coalesce(t.original,f.path),dir,size,mtime,v.file IS NOT NULL,t.id,
+    // Count and page share the reader transaction. Keep joins out of the
+    // folder sort and retain only the nearer end of the ordered result.
+    let plain = a.view.is_empty()
+        && a.q.is_empty()
+        && a.min == 0
+        && a.max.is_none()
+        && a.since == 0
+        && a.tag.is_empty()
+        && a.kind.is_empty();
+    let mut total = 0usize;
+    let mut skip = a.offset;
+    let mut take = limit;
+    let mut reverse = false;
+    let sql = if plain {
+        let folder = include_str!("folder-filter.sql");
+        total = db.query_row(
+            &format!("SELECT count(*) FROM files f WHERE {folder}"),
+            params![a.path, uid],
+            |r| r.get(0),
+        )?;
+        take = limit.min(total.saturating_sub(skip));
+        let tail = total.saturating_sub(skip.saturating_add(take));
+        reverse = tail < skip;
+        if reverse {
+            skip = tail;
+        }
+        format!(
+            include_str!("folder.sql"),
+            folder = folder,
+            total = total,
+            directories = if reverse { "ASC" } else { "DESC" },
+            order = order,
+            direction = if a.desc != reverse { "DESC" } else { "ASC" },
+            ties = if reverse { "DESC" } else { "ASC" }
+        )
+    } else {
+        format!("SELECT coalesce(t.original,f.path),dir,size,mtime,v.file IS NOT NULL,t.id,
  (SELECT json_group_array(name) FROM file_tags JOIN tags ON tags.id=tag WHERE file=f.id),COUNT(*) OVER()
  FROM files f LEFT JOIN favorites v ON v.file=f.id AND v.uid=?10 LEFT JOIN trash t ON t.file=f.id
- WHERE f.owner=?10 AND {filter} AND instr(lower(coalesce(t.original,f.path)),lower(?2))>0 AND size BETWEEN ?3 AND ?4 AND mtime/1000000000>=?5
+ WHERE f.owner=?10 AND {filter} AND instr(lower({searchable}),lower(?2))>0 AND size BETWEEN ?3 AND ?4 AND mtime/1000000000>=?5
  AND (?6='' OR EXISTS(SELECT 1 FROM file_tags JOIN tags ON tags.id=tag WHERE file=f.id AND name=?6))
- AND (?7='' OR (?7='folder' AND dir=1) OR (?7='file' AND dir=0) OR (dir=0 AND lower(f.path) LIKE '%.'||lower(?7)))
- ORDER BY dir DESC,{order} {direction},f.id LIMIT ?8 OFFSET ?9");
+ AND (?7='' OR (?7='folder' AND dir=1) OR (?7='file' AND dir=0) OR (dir=0 AND lower({searchable}) LIKE '%.'||lower(?7)))
+ ORDER BY dir DESC,{order} {direction},f.id LIMIT ?8 OFFSET ?9")
+    };
     let mut query = db.prepare(&sql)?;
-    let mut total = 0usize;
-    let rows=query.query_map(params![a.path,a.q,a.min,a.max.unwrap_or(i64::MAX as u64),a.since,a.tag,a.kind,limit,a.offset,uid],|r|{
- total=r.get(7)?;
- let path:String=r.get(0)?;let tags:Value=serde_json::from_str(&r.get::<_,String>(6)?).unwrap_or_default();
- Ok(json!({"path":path,"name":path.rsplit('/').next(),"dir":r.get::<_,bool>(1)?,"size":r.get::<_,u64>(2)?,"modified":r.get::<_,i64>(3)?/1000000,"favorite":r.get::<_,bool>(4)?,"trash":r.get::<_,Option<i64>>(5)?,"tags":tags,"mime":mime(&path)}))
- })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let max = a.max.unwrap_or(i64::MAX as u64);
+    let bindings = if plain {
+        params![a.path, uid, take, skip]
+    } else {
+        params![a.path, a.q, a.min, max, a.since, a.tag, a.kind, take, skip, uid]
+    };
+    let mut rows = query
+        .query_map(bindings, |r| {
+            total = r.get(7)?;
+            let path: String = r.get(0)?;
+            let tags: Value = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+            Ok(json!({
+                "path":path, "name":path.rsplit('/').next(), "dir":r.get::<_,bool>(1)?,
+                "size":r.get::<_,u64>(2)?, "modified":r.get::<_,i64>(3)?/1000000,
+                "favorite":r.get::<_,bool>(4)?, "trash":r.get::<_,Option<i64>>(5)?,
+                "tags":tags, "mime":mime(&path)
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if reverse {
+        rows.reverse();
+    }
     // A deletion can remove the last page between two requests.
-    if rows.is_empty() && a.offset > 0 {
+    if !plain && rows.is_empty() && a.offset > 0 {
         let mut first = query.query(params![
             a.path,
             a.q,

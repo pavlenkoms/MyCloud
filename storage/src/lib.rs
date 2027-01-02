@@ -1,4 +1,10 @@
+pub mod archive_recovery;
+pub mod backup;
+pub mod consistency;
+pub mod events;
 pub mod fs;
+pub mod incremental;
+pub mod quota;
 use anyhow::{ensure, Result};
 use cloud_core::now;
 pub use rusqlite::{self, params, Connection, OptionalExtension};
@@ -17,6 +23,8 @@ fn migrate(db: &mut Connection) -> Result<()> {
         include_str!("003.sql"),
         include_str!("004.sql"),
         include_str!("005.sql"),
+        include_str!("006.sql"),
+        include_str!("007.sql"),
     ];
     ensure!(version <= steps.len(), "database created by newer server");
     for sql in steps.iter().skip(version) {
@@ -44,6 +52,7 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 pub struct Store {
     pub root: Arc<PathBuf>,
     tx: mpsc::Sender<Job>,
+    bus: events::Bus,
 }
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
@@ -52,22 +61,40 @@ impl Store {
         }
         let guard = lock(root)?;
         let mut db = Connection::open(root.join("meta.db"))?;
+        ensure!(
+            !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='archive_files_v1')", [], |r| r.get::<_,bool>(0))?,
+            "pending archive metadata: use review-archive and restore-archive on a verified working copy before startup"
+        );
         db.execute_batch("pragma foreign_keys=on;pragma journal_mode=WAL;")?;
         integrity(&db)?;
         migrate(&mut db)?;
+        quota::init(&db, root)?;
         let (tx, mut rx) = mpsc::channel::<Job>(128);
+        let mut cursor = events::latest(&db)?;
+        let (bus, _) = tokio::sync::broadcast::channel(1024);
+        let publisher = bus.clone();
         std::thread::Builder::new()
             .name("sqlite-writer".into())
             .spawn(move || {
                 let _guard = guard;
                 while let Some(job) = rx.blocking_recv() {
-                    job(&mut db)
+                    let before = db.total_changes();
+                    job(&mut db);
+                    if db.total_changes() != before && db.is_autocommit() {
+                        if let Err(e) = events::publish(&db, &publisher, &mut cursor) {
+                            tracing::warn!(%e,"node event dispatch failed");
+                        }
+                    }
                 }
             })?;
         Ok(Self {
             root: Arc::new(root.into()),
             tx,
+            bus,
         })
+    }
+    pub fn subscribe(&self) -> events::Subscription {
+        self.bus.subscribe()
     }
     pub fn queued(&self) -> usize {
         self.tx.max_capacity() - self.tx.capacity()
@@ -152,7 +179,7 @@ mod tests {
         assert_eq!(db.user_name(1)?.unwrap(), "demo");
         assert_eq!(
             db.query_row("pragma user_version", [], |r| r.get::<_, usize>(0))?,
-            5
+            7
         );
         integrity(&db)
     }

@@ -95,6 +95,27 @@ def run(d):
             time.sleep(.1)
         else:raise AssertionError('watcher')
     assert any(json.loads(line)['event']=='sync:missing' for line in (d/'data/audit.jsonl').read_text().splitlines())
+    with sqlite3.connect(d/'data/meta.db') as db:
+        records=db.execute("select event,path from audit_log order by id").fetchall()
+    mirror=[(e["event"],e["path"]) for e in map(json.loads,(d/"data/audit.jsonl").read_text().splitlines())]
+    assert records==mirror
+    for event,name in [("created","docs"),("created","docs/a.txt"),("updated","docs/a.txt"),
+                       ("created","docs/b.txt"),("moved","docs/c.txt"),("deleted","docs"),
+                       ("restored","docs"),("created","a.zip"),("created","new"),("created","new/x"),
+                       ("created","new/y"),("moved","new/z"),("deleted","new")]:
+        assert ("files:node:"+event,name) in records,(event,name)
+    assert ("move:source","docs/b.txt") in records and ("copy:source","new/x") in records
+    assert ("sync:upsert","external") in records and ("sync:missing","external") in records
+    assert all(name!="no" for _,name in records)
+    for _ in range(50):
+        stats=json.loads(api("/api/metrics"))["plugins"]["file_stats"]
+        if stats["processed"]==sum(e.startswith("files:node:") for e,_ in records):break
+        time.sleep(.02)
+    else: raise AssertionError(stats)
+    assert not stats["failed"] and not stats["missed"]
+    for op in ["created","updated","moved","deleted","restored"]:
+        assert stats[op]==sum(e=="files:node:"+op for e,_ in records)
+    print("REST, DAV, sync audit SQLite/JSONL and file_stats plugin OK",flush=True)
     print('external add and delete passed',flush=True)
     if '--load' in sys.argv:
         start_time=time.monotonic()
@@ -157,6 +178,7 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:stop()
     if '--load' in sys.argv:sys.exit(0)
     subprocess.run([binary,'backup',d/'snapshot'],env=env,check=True)
+    subprocess.run([binary,'verify-backup',d/'snapshot'],env=env,check=True)
     import shutil
     shutil.copytree(d/'snapshot',d/'restore')
     start(d/'restore')

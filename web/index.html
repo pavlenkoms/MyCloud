@@ -41,12 +41,13 @@
             required
             autofocus /></label
         ><label
-          >Код 2FA, если включён<input
+          >Код 2FA или резервный код<input
             id="otp"
-            inputmode="numeric"
+            type="password"
             autocomplete="one-time-code"
-            maxlength="6" /></label
+            maxlength="32" /></label
         ><button class="primary">Войти</button
+        ><button type="button" id="resetPassword">Забыли пароль?</button
         ><label id="ldapChoice" hidden
           ><input type="checkbox" id="ldap" />Войти через LDAP / AD</label
         ><a id="oauth" href="/api/oauth/start" hidden>Войти через OAuth2</a
@@ -59,6 +60,7 @@
           ><svg class="logo"><use href="#logo" /></svg>MyCloud</strong
         >
         <nav id="nav"></nav>
+        <button id="cameraOpen" hidden>Фото с телефона</button>
         <button id="account">Учётная запись</button
         ><button id="logout" title="Выйти">
           <b>A</b> <i id="identity">admin</i> <span>Выйти</span>
@@ -82,6 +84,19 @@
           <button id="filter">Фильтры</button
           ><button id="layout" aria-label="Сменить вид"></button>
         </div>
+        <section id="shareTools" hidden>
+          <label
+            >Доступ
+            <select id="shareKind">
+              <option value="">Все способы</option>
+              <option value="link">По ссылке</option>
+              <option value="request">Приём файлов</option>
+              <option value="user">Пользователи</option>
+              <option value="group">Группы</option>
+            </select>
+          </label>
+          <button id="refreshShares">Обновить</button>
+        </section>
         <section id="photoTools" hidden>
           <div class="photoControls">
             <label>Дата съёмки <input type="date" id="taken" /></label>
@@ -157,6 +172,24 @@
     </div>
     <div id="menu" hidden></div>
     <div id="toast" hidden role="status"></div>
+    <dialog id="cameraPanel" aria-labelledby="cameraTitle">
+      <h2 id="cameraTitle">Фото с телефона</h2>
+      <p>Папка назначения · <strong id="cameraPath"></strong></p>
+      <small>Чтобы сменить папку, откройте её в «Файлах». Очередь прежней папки приостановится.</small>
+      <label><input id="cameraWifi" type="checkbox" checked /> Только Wi-Fi</label>
+      <label><input id="cameraPower" type="checkbox" checked /> Только на зарядке</label>
+      <button id="cameraEnable" class="primary">Включить</button>
+      <button id="cameraPause">Приостановить</button>
+      <div id="cameraActions" hidden>
+        <button id="cameraShoot">Снять фото</button>
+        <input id="cameraLens" type="file" accept="image/*" capture="environment" hidden />
+        <button id="cameraPick">Выбрать фото</button>
+        <input id="cameraFiles" type="file" accept="image/*" multiple hidden />
+      </div>
+      <p id="cameraStatus" role="status"></p>
+      <small>До 32 МБ на фото. Копии хранятся в браузере до отправки. Оставьте вкладку открытой. Имя файла — сумма SHA-256. Оригиналы на устройстве сохраняются.</small>
+      <footer><button id="cameraClose">Закрыть</button></footer>
+    </dialog>
     <dialog id="modal">
       <form method="dialog">
         <h2></h2>
@@ -167,14 +200,51 @@
         </footer>
       </form>
     </dialog>
+    <dialog id="duplicates" aria-labelledby="dupeHeading">
+      <header>
+        <h2 id="dupeHeading">Дубликаты</h2>
+        <button id="dupeClose">Закрыть</button>
+      </header>
+      <p>
+        Поиск сравнит доступные вам файлы, включая общие папки и архив. Файлы
+        останутся на месте.
+      </p>
+      <div id="dupeActions">
+        <button id="dupeStart" class="primary">Начать поиск</button>
+        <button id="dupeCancel" hidden>Остановить</button>
+        <button id="dupeRefresh" hidden>Обновить</button>
+      </div>
+      <progress id="dupeProgress" hidden></progress>
+      <p id="dupeStatus" role="status"></p>
+      <div id="dupeResults"></div>
+      <footer hidden>
+        <button id="dupePrev">Назад</button>
+        <button id="dupeNext">Далее</button>
+      </footer>
+    </dialog>
     <dialog id="viewer">
       <header>
         <button id="left">←</button><button id="right">→</button><span></span
         ><button id="convert" hidden>Совместимый MP4</button
+        ><button
+          id="photoInfo"
+          aria-controls="photoDetails"
+          aria-expanded="false"
+          hidden
+        >
+          Сведения</button
         ><button id="zoom">＋</button><button id="full">⛶</button><a>Скачать</a
         ><button id="close">Закрыть</button>
       </header>
-      <article></article>
+      <div id="viewerBody">
+        <article></article>
+        <section
+          id="photoDetails"
+          aria-label="Сведения о снимке"
+          aria-live="polite"
+          hidden
+        ></section>
+      </div>
     </dialog>
     <script type="module" src="/app.js"></script>
   </body>

@@ -1,0 +1,11 @@
+[Unit]
+Description=Evaluate MyCloud Gen2 backup schedule in UTC
+
+[Timer]
+OnCalendar=*-*-* *:*:00 UTC
+AccuracySec=5s
+Persistent=true
+Unit=mycloud-gen2-backup.service
+
+[Install]
+WantedBy=timers.target

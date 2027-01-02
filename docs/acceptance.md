@@ -1,4 +1,8 @@
-# Промежуточный отчёт по MyCloud Gen2
+# Приёмка MyCloud Gen2
+
+[Итог M5 и покрытие раздела 7 ТЗ](m5.md). Далее приведены результаты по мере прохождения этапов.
+
+## Исходный отчёт M1
 
 Среда проверки — macOS arm64, rustc и Cargo 1.86.0, профиль dev, SQLite bundled, локальный диск, HTTP loopback. Указанные результаты относятся к одному запуску. [Чек-лист](DoD.md) отмечает проверенные пункты. M1 закрыта. [Ревью хранилища и перенос](storage-review.md) выполнены исполнителем.
 
@@ -37,7 +41,7 @@ python3 tests/proxy.py
 
 - Перенос проверен на mini-server в чистой Ubuntu командой tests/restore-linux.sh. Пример Nginx проверен на локальном стенде со случайными портами, временным каталогом и сертификатом localhost. Нужен независимый обзор транзакций, прав, защиты от подмены путей и обработки аварий. SQLite, файловая система и JSONL не имеют единого атомарного commit.
 - Загрузка через PUT потоковая. ZIP собирается во временный файл перед отправкой. Массовое скачивание в браузере использует Blob. Большие деревья при копировании занимают поток записи. Поддержка регистронезависимых ФС и нормализации Unicode требует дополнительных тестов.
-- Для M5 остаются события для подписчиков, изоляция плагинов, standalone TLS и общая приёмка.
+- События для подписчиков, изоляция отказов плагинов и standalone TLS проверены на [M5](m5.md).
 
 ## Дополнение M1
 
@@ -81,3 +85,43 @@ python3 tests/proxy.py
 ## M4. Производительность
 
 [Методика, замеры и ревью](m4.md). На mini-server пройдены плановая сверка 100 000 файлов, прерывание в обеих фазах, контроль времени отклика, лимитов, перегрузки и массовой генерации миниатюр. В браузере проверена одновременная загрузка 12 файлов. Миграция схемы для M4 не требуется.
+
+## Приоритет миниатюр
+
+[Сравнение на 100 крупных JPEG и проверки порядка загрузки](m4.md#очередь-миниатюр-на-странице). Клиентские проверки запускаются через python3 tests/media.py. Запись производных данных можно пропустить при занятой БД. Для оригиналов требования к фиксации не менялись.
+
+## Дата съёмки
+
+В tests/media.py на тестовом JPEG проверено DateTimeOriginal, получение даты через выданное право, запрет после отзыва и отсутствие прежней даты после замены снимка. В Chrome tests/media.mjs проверяет подпись «Снято 17.04.2025 в 12:45» в файлах и галерее, а также её исчезновение при переходе к видео. tests/preview-order.mjs проверяет подпись при отсутствии EXIF.
+
+## M6 first increment
+
+[Deployment and test evidence](m6-review.md#first-deployment-evidence) for `20261231T113053Z.v5dTZxSX`. [M6 acceptance](m6-dod.md) remains open.
+
+## M6 archive recovery
+
+[Release evidence](m6-review.md#archive-metadata-recovery-evidence) for `20261231T113859Z.nqpaFpXL`. [M6.3 gates](m6-dod.md) distinguish synthetic recovery from live mount checks.
+
+## M6.1–M6.3 verification
+
+[Isolated bindfs cutover and rollback](m6-review.md#isolated-archive-drill) passed with the installed release `20261231T113859Z.nqpaFpXL`. [M6.4–M6.8](m6-dod.md) remain open.
+
+## M6.4 monitoring
+
+[Local health alerts](m6-review.md#health-monitor) deployed and verified on `20261231T150549Z.hEndZus3`. The current [M6 gates](m6-dod.md) track remaining work.
+
+## M6.5 consistency
+
+[Audit evidence](m6-review.md#consistency-audit) and [operator procedure](consistency.md) for release `20261231T152253Z.I0xKAPwQ`. Backup scheduling and pruning remain disabled.
+
+## M6.6 scheduler implementation
+
+[Deployment and synthetic drill](m6-review.md#backup-scheduling) passed for `20261231T155705Z.IpP8heqA`. [Production acceptance](m6-dod.md) remains pending owner approval of storage and downtime.
+
+## M6.6 settings CLI
+
+Release `20261231T161351Z.zrPg2xRy` verified on mini-server. [Settings tests](../tests/scheduler.py) passed locally and in the Linux drill. Coverage includes disabled drafts, partial edits, simulated volume discovery, invalid edits, job locking and private file permissions. The [CLI](backup-schedule.md#edit-settings) showed disabled defaults. No production config file or target was created. The timer remained disabled and inactive. REST and DAV denied archive writes.
+
+## M6.6 admin backup editor
+
+Release `20261231T162013Z.HzdJMGxr` confirmed through the running executable, installed helper path and served app.js. [API tests](../tests/backup-ui.py) passed locally and with the deployed binary and helper under a temporary HOME. [Chrome tests](../tests/backup-ui.mjs) covered desktop and 375-pixel layouts, validation, draft persistence, cancellation and non-admin visibility. Password and smoke browser regressions, 21 Rust tests, formatting and Clippy passed. Timer switching was mocked. The production timer remained disabled and inactive, no production destination was selected, and REST and DAV denied archive writes.

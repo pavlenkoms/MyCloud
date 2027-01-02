@@ -18,9 +18,9 @@ binary = Path("target/debug/cloud-server").absolute()
 password = "fake-test-password"
 
 
-def otp(secret):
+def otp(secret, offset=0):
     key = base64.b32decode(secret)
-    counter = struct.pack(">Q", int(time.time()) // 30)
+    counter = struct.pack(">Q", int(time.time()) // 30 + offset)
     digest = hmac.new(key, counter, hashlib.sha1).digest()
     n = digest[-1] & 15
     value = int.from_bytes(digest[n:n+4], 'big') & 0x7fffffff
@@ -90,13 +90,13 @@ def run():
     enrollment = call("/api/totp/setup","POST",alice)
     secret = enrollment["secret"]
     call("/api/totp/confirm","POST",alice,{"code":"invalid"},403)
-    call("/api/totp/confirm","POST",alice,{"code":otp(secret)},204)
+    call("/api/totp/confirm","POST",alice,{"code":otp(secret,-1)},204)
     call("/api/session",headers=alice,expected=401)
     login("alice","invalid",401)
     login("alice","",401)
     fresh = login("alice",otp(secret))
     assert call("/api/session",headers=fresh)["totp"]
-    call("/api/totp","DELETE",fresh,{"code":otp(secret)},204)
+    call("/api/totp","DELETE",fresh,{"code":otp(secret,1)},204)
     assert login("alice")
     print("TOTP setup, rejected code, login and disable OK")
     for _ in range(10):

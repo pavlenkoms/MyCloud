@@ -1,0 +1,14 @@
+[Unit]
+Description=MyCloud Gen2 scheduled offline snapshot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/mycloud-gen2/backup.py tick
+ExecStopPost=/usr/bin/python3 %h/.local/lib/mycloud-gen2/backup.py recover
+TimeoutStartSec=3h
+TimeoutStopSec=3min
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+LimitCORE=0

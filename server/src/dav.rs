@@ -19,7 +19,7 @@ pub fn path(route: &str, root: &str) -> Result<String> {
         .decode_utf8()?,
     )
 }
-fn xml(s: &str) -> String {
+pub(super) fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

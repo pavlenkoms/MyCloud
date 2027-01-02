@@ -83,10 +83,23 @@ with tempfile.TemporaryDirectory() as work, ThreadingHTTPServer(('127.0.0.1',0),
         call(client(),'/api/oauth/start',expected=401)
         call(client(),'/api/oauth/callback?state=bad&code=x',expected=401)
         print('OAuth callback, PKCE, replay, state and admin exclusion OK')
-        assert call(client(),'/api/ldap','alice:abcdef')['user']=='alice'
+        directory=client()
+        assert call(directory,'/api/ldap','alice:abcdef')['user']=='alice'
         call(client(),'/api/ldap','alice:incorrect',401)
         call(client(),'/api/ldap','alice:',401)
         print('LDAP bind, invalid and empty passwords OK')
+        promote=Request(base+'/api/users', method='PATCH', headers={'X-Cloud':'1','X-CSRF-Token':csrf},
+                        data=json.dumps(dict(id=2,admin=True)).encode())
+        with admin.open(promote,timeout=10) as response:
+            assert response.status==204
+        for prior in (directory,c):
+            assert not call(prior,'/api/session')['admin']
+            call(prior,'/api/users',expected=403)
+        call(client(),'/api/ldap','alice:abcdef',401)
+        oauth.subject='42'
+        call(client(),'/api/oauth/start',expected=401)
+        assert call(client(),'/api/login','alice:test-user-only')['admin']
+        print('Existing provider sessions stayed unprivileged after promotion. Local login gained admin.')
     finally:
         proc.send_signal(signal.SIGINT)
         proc.wait(timeout=10)

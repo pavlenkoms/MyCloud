@@ -39,9 +39,31 @@ fn relocate(db: &Connection, uid: i64, a: &str, b: &str) -> Result<()> {
     db.execute("UPDATE files SET path=?3||substr(path,length(?2)+1),parent=CASE WHEN path=?2 THEN ?4 ELSE ?3||substr(parent,length(?2)+1) END WHERE owner=?1 AND (path=?2 OR instr(path,?2||'/')=1)",params![uid,a,b,parent(b)])?;
     Ok(())
 }
+pub fn staging_space(root: &Path, bytes: u64) -> Result<()> {
+    ensure!(
+        fs2::available_space(root)?.saturating_sub(256 * 1024 * 1024) >= bytes,
+        "staging full"
+    );
+    Ok(())
+}
 pub fn snapshot(src: &Path, dst: &Path) -> Result<()> {
+    snapshot_with_base(src, dst, false, None)
+}
+pub fn incremental_snapshot(src: &Path, dst: &Path, base: Option<&Path>) -> Result<()> {
+    snapshot_with_base(src, dst, true, base)
+}
+fn snapshot_with_base(src: &Path, dst: &Path, increment: bool, base: Option<&Path>) -> Result<()> {
     ensure!(src.join("meta.db").is_file(), "missing meta.db");
     let _guard = lock(src)?;
+    let uploads = src.join(".resume-v1");
+    if uploads.try_exists()? {
+        for entry in disk::read_dir(&uploads)? {
+            ensure!(
+                !entry?.path().join("pending").try_exists()?,
+                "restart service for upload recovery before snapshot"
+            );
+        }
+    }
     let skip = external(src, 1, "archive").then(|| src.join("files/1/archive"));
     let parent = dst
         .parent()
@@ -50,23 +72,53 @@ pub fn snapshot(src: &Path, dst: &Path) -> Result<()> {
         !dst.try_exists()? && !parent.canonicalize()?.starts_with(src.canonicalize()?),
         "invalid destination"
     );
+    if let Some(base) = base {
+        let root = base.canonicalize()?;
+        let live = src.canonicalize()?;
+        ensure!(
+            !live.starts_with(&root) && !root.starts_with(live),
+            "base overlaps live data"
+        );
+    }
+    let index = increment
+        .then(|| incremental::Index::new(&parent.canonicalize()?, base))
+        .transpose()?;
     let stage = tempfile::tempdir_in(parent)?;
     let tree = stage.path().join("snapshot");
-    copy_filtered(src, &tree, skip.as_deref())?;
+    copy_filtered(src, &tree, skip.as_deref(), true, index.as_ref(), u64::MAX)?;
+    disk::set_permissions(&tree, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     {
         let db = Connection::open(tree.join("meta.db"))?;
         if skip.is_some() {
-            db.execute_batch("PRAGMA foreign_keys=ON; DELETE FROM files WHERE owner=1 AND (path='archive' OR instr(path,'archive/')=1);")?;
+            archive_recovery::export(&db)?;
         }
-        integrity(&db)?;
+        // A restored snapshot starts a new cursor domain, even if later writes
+        // happen to reuse the same sequence numbers as the original server.
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 7 {
+            db.execute_batch(
+                "DELETE FROM sync_log; UPDATE sync_identity SET secret=randomblob(32);",
+            )?;
+        }
+        // Compact the staged copy only. A standalone rollback-mode DB
+        // allows read-only verification without creating WAL sidecars.
+        db.execute_batch("PRAGMA journal_mode=DELETE; UPDATE media SET thumb=NULL WHERE thumb IS NOT NULL; VACUUM;")?;
+        backup::check_db(&db)?;
     }
+    backup::seal(&tree)?;
     disk::rename(tree, dst)?;
     Ok(())
 }
 pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    copy_filtered(src, dst, None)
+    copy_filtered(src, dst, None, false, None, u64::MAX)
 }
-fn copy_filtered(src: &Path, dst: &Path, skip: Option<&Path>) -> Result<()> {
+fn copy_filtered(
+    src: &Path,
+    dst: &Path,
+    skip: Option<&Path>,
+    snapshot: bool,
+    index: Option<&incremental::Index>,
+    mut available: u64,
+) -> Result<()> {
     ensure!(!dst.try_exists()?, "exists");
     ensure!(
         !dst.parent()
@@ -75,13 +127,25 @@ fn copy_filtered(src: &Path, dst: &Path, skip: Option<&Path>) -> Result<()> {
             .starts_with(src.canonicalize()?),
         "recursive copy"
     );
+    let staging = src.join(".resume-v1");
+    let device = disk::symlink_metadata(src)?.dev();
     for item in WalkDir::new(src)
         .follow_root_links(false)
         .into_iter()
-        .filter_entry(|e| Some(e.path()) != skip)
+        .filter_entry(|e| Some(e.path()) != skip && !(snapshot && e.path() == staging))
     {
         let item = item?;
         let p = item.path();
+        if snapshot {
+            ensure!(
+                item.metadata()?.dev() == device,
+                "unexpected volume in backup"
+            );
+            if p.strip_prefix(src)? == Path::new(backup::SEAL) {
+                ensure!(item.file_type().is_file(), "invalid prior seal");
+                continue;
+            }
+        }
         let target = if p == src {
             dst.into()
         } else {
@@ -91,7 +155,20 @@ fn copy_filtered(src: &Path, dst: &Path, skip: Option<&Path>) -> Result<()> {
             disk::create_dir(target)?
         } else {
             ensure!(item.file_type().is_file(), "special file");
-            disk::copy(p, target)?;
+            let relative = p.strip_prefix(src)?;
+            if let Some(index) = index.filter(|_| incremental::payload(relative)) {
+                index.copy(p, &target)?;
+            } else {
+                if !snapshot {
+                    ensure!(item.metadata()?.len() <= available, "quota exceeded");
+                }
+                let copied = disk::copy(p, target)?;
+                if !snapshot {
+                    available = available
+                        .checked_sub(copied)
+                        .ok_or_else(|| anyhow::anyhow!("quota exceeded"))?;
+                }
+            }
         }
     }
     Ok(())
@@ -183,6 +260,8 @@ pub fn mutate_as(
                 writable(root, uid, &original)?;
                 let dst = file(&base, &original)?;
                 ensure!(!dst.try_exists()?, "exists");
+                let bytes:u64=tx.query_row("SELECT coalesce(sum(size),0) FROM files WHERE owner=?1 AND dir=0 AND (path=?2 OR instr(path,?2||'/')=1)",params![uid,old],|r|r.get(0))?;
+                quota::reserve(&tx, root, uid, bytes)?;
                 relocate(&tx, uid, &old, &original)?;
                 tx.delete_trash(key)?;
                 disk::rename(&src, &dst)?;
@@ -199,8 +278,22 @@ pub fn mutate_as(
             Op::Put(tmp) => {
                 let dst = file(&base, &name)?;
                 let exists = dst.try_exists()?;
-                if exists {
+                let previous = if exists {
                     ensure!(dst.is_file(), "directory");
+                    let m = dst.metadata()?;
+                    id(&tx, uid, &name)?;
+                    upsert(&tx, uid, &name, &m)?;
+                    m.len()
+                } else {
+                    0
+                };
+                quota::reserve(
+                    &tx,
+                    root,
+                    uid,
+                    tmp.as_file().metadata()?.len().saturating_sub(previous),
+                )?;
+                if exists {
                     let f = id(&tx, uid, &name)?;
                     let object: String =
                         tx.query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
@@ -208,6 +301,10 @@ pub fn mutate_as(
                     tx.execute(
                         "INSERT INTO file_versions(file,object) VALUES(?,?)",
                         params![f, object],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO version_size VALUES(?,?)",
+                        params![tx.last_insert_rowid(), previous],
                     )?;
                     disk::hard_link(&dst, &backup)?;
                     undo = Some((backup, dst.clone()));
@@ -234,7 +331,8 @@ pub fn mutate_as(
                 } else {
                     let stage = tempfile::tempdir_in(root.join("tmp"))?;
                     let temp = stage.path().join("copy");
-                    copy_tree(&src, &temp)?;
+                    let available = quota::remaining(&tx, root, uid)?;
+                    copy_filtered(&src, &temp, None, false, None, available)?;
                     disk::rename(temp, &dst)?;
                     created = Some(dst.clone());
                     for entry in WalkDir::new(&dst).min_depth(1) {
@@ -402,6 +500,7 @@ pub fn create_batch(
             ensure!(!dst.try_exists()?, "exists");
             let save = tx.savepoint()?;
             let m = tmp.as_file().metadata()?;
+            quota::reserve(&save, root, owner, m.len())?;
             let time = m.mtime() * 1000000000 + m.mtime_nsec();
             let inserted=save.prepare_cached(
                 "INSERT INTO files(owner,path,parent,dir,size,mtime,inode) VALUES(?,?,?,0,?,?,?)

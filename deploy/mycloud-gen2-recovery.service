@@ -1,0 +1,11 @@
+[Unit]
+Description=MyCloud Gen2 isolated synthetic Ubuntu recovery drill
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B %h/.local/lib/mycloud-gen2/recovery.py
+TimeoutStartSec=5min
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+LimitCORE=0

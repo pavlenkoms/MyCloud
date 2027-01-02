@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly isolated MyCloud Gen2 recovery drill
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00 UTC
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target
